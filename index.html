@@ -1,0 +1,143 @@
+
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>INFINITOS CLIP DOWNLOADER</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#090909;color:#fff;font-family:Arial,sans-serif;padding:20px}
+.container{max-width:650px;margin:auto}
+header{text-align:center;padding:25px 10px}
+.logo{font-size:27px;font-weight:900;color:#ff7900}
+.logo span{color:white}
+.tag{color:#aaa;font-size:12px;letter-spacing:3px;margin-top:8px}
+h2{font-size:17px;margin:25px 0 12px}
+.card{background:#171717;border:1px solid #303030;border-radius:14px;padding:17px;margin-bottom:15px}
+label{display:block;color:#bbb;font-size:13px;margin:13px 0 7px}
+input,select{width:100%;background:#0b0b0b;color:white;border:1px solid #444;border-radius:9px;padding:13px;font-size:15px}
+button{border:0;border-radius:9px;padding:14px;font-weight:bold;font-size:14px;cursor:pointer}
+.primary{background:#ff7900;color:#111;width:100%;margin-top:15px}
+.secondary{background:#292929;color:white}
+.small{padding:8px 12px}
+.row{display:flex;gap:10px}
+.row>div{flex:1;min-width:0}
+.clip{background:#242424;border-radius:9px;padding:12px;margin-top:10px;display:flex;justify-content:space-between;align-items:center;gap:8px}
+.clip small{color:#bbb}
+.status{color:#ff9a36;font-size:13px;line-height:1.5;margin-top:12px}
+footer{text-align:center;color:#666;font-size:11px;padding:25px}
+</style>
+</head>
+<body>
+<div class="container">
+<header>
+<div class="logo">GOSH <span>×</span> INFINITOS ♾️</div>
+<div class="tag">CLIP DOWNLOADER</div>
+</header>
+
+<div class="card">
+<h2>🎬 ENLACE DE TRANSMISIÓN</h2>
+<label>Pega el enlace de la repetición de GOSH</label>
+<input id="url" type="url" placeholder="https://gosh.com/...">
+<div class="status">Pega el enlace de tu transmisión para preparar el análisis.</div>
+</div>
+
+<div class="card">
+<h2>🤖 DETECCIÓN DE MOMENTOS</h2>
+<label>Tipo de momentos</label>
+<select id="moments">
+<option>Ambos: virales y reacciones</option>
+<option>Momentos graciosos y virales</option>
+<option>Reacciones, gritos y emociones</option>
+</select>
+<label>Duración de clips</label>
+<select id="duration">
+<option>Variada - automática</option>
+<option>15 a 30 segundos</option>
+<option>30 a 60 segundos</option>
+</select>
+<label>Calidad de exportación</label>
+<select id="quality">
+<option>1080p Full HD</option>
+<option>720p HD</option>
+</select>
+<button class="primary" onclick="analyze()">✨ DETECTAR MEJORES MOMENTOS</button>
+<div id="analysis" class="status"></div>
+</div>
+
+<div class="card">
+<h2>✂️ CREAR FRAGMENTOS</h2>
+<div class="row">
+<div>
+<label>Inicio (HH:MM:SS)</label>
+<input id="start" placeholder="00:15:20">
+</div>
+<div>
+<label>Final (HH:MM:SS)</label>
+<input id="end" placeholder="00:15:50">
+</div>
+</div>
+<button class="primary" onclick="addClip()">＋ AÑADIR FRAGMENTO</button>
+<h2>📁 MI LISTA DE CLIPS</h2>
+<div id="clips"><small style="color:#888">Todavía no has añadido fragmentos.</small></div>
+</div>
+
+<footer>INFINITOS CLIP DOWNLOADER<br>LOS INFINITOS ♾️</footer>
+</div>
+
+<script>
+let clips=[];
+function validTime(t){
+return /^(\d{2,}):([0-5]\d):([0-5]\d)$/.test(t);
+}
+function seconds(t){
+let p=t.split(":").map(Number);
+return p[0]*3600+p[1]*60+p[2];
+}
+function addClip(){
+let a=document.getElementById("start").value.trim();
+let b=document.getElementById("end").value.trim();
+if(!validTime(a)||!validTime(b)||seconds(b)<=seconds(a)){
+alert("Revisa las horas. Usa HH:MM:SS y un final posterior al inicio.");
+return;
+}
+clips.push({a,b});
+render();
+}
+function removeClip(i){
+clips.splice(i,1);
+render();
+}
+function render(){
+let box=document.getElementById("clips");
+if(!clips.length){
+box.innerHTML='<small style="color:#888">Todavía no has añadido fragmentos.</small>';
+return;
+}
+box.innerHTML="";
+clips.forEach((c,i)=>{
+let el=document.createElement("div");
+el.className="clip";
+let info=document.createElement("span");
+info.textContent="CLIP "+(i+1)+" · "+c.a+" → "+c.b;
+let btn=document.createElement("button");
+btn.className="secondary small";
+btn.textContent="Quitar";
+btn.onclick=()=>removeClip(i);
+el.append(info,btn);
+box.appendChild(el);
+});
+}
+function analyze(){
+let url=document.getElementById("url").value.trim();
+let out=document.getElementById("analysis");
+if(!url.startsWith("https://")){
+out.textContent="Primero pega un enlace válido de GOSH.";
+return;
+}
+out.textContent="Enlace recibido. La conexión con GOSH y el motor de detección automática todavía deben instalarse en el servidor. Esta versión no descarga ni analiza videos todavía.";
+}
+</script>
+</body>
+</html>
