@@ -17,53 +17,57 @@ header{text-align:center;padding:25px 0}
 h2{font-size:18px;margin-top:0}
 label{display:block;color:#ccc;font-size:13px;margin:14px 0 7px}
 input{width:100%;padding:14px;border-radius:8px;border:1px solid #444;background:#0d0d0d;color:white;font-size:14px}
-button{width:100%;padding:15px;border:0;border-radius:9px;background:#ff7900;color:white;font-weight:bold;font-size:15px;margin-top:15px;cursor:pointer}
+button{width:100%;padding:14px;border:0;border-radius:9px;background:#ff7900;color:white;font-weight:bold;font-size:14px;margin-top:12px;cursor:pointer}
 button:disabled{opacity:.5}
 .secondary{background:#292929}
-.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .result{background:#101010;border:1px solid #333;border-radius:9px;padding:14px;margin-top:15px;font-size:14px;line-height:1.7;overflow-wrap:anywhere}
 .small{font-size:12px;color:#999;line-height:1.5}
 .status{color:#ff9a36}
+.moment{background:#222;padding:14px;border-radius:9px;margin-top:12px}
+.moment strong{color:#ff9a36}
 </style>
 </head>
 <body>
 <div class="container">
+
 <header>
 <div class="logo">♾️ INFINITOS <span>CLIPS</span></div>
-<p class="subtitle">GOSH LIVE • CLIP DOWNLOADER</p>
+<p class="subtitle">GOSH LIVE • INTELLIGENT CLIP DOWNLOADER</p>
 </header>
 
 <div class="card">
 <h2>🎬 Transmisión GOSH</h2>
 <label>Enlace directo M3U8</label>
-<input id="videoUrl" type="url" placeholder="Pega aquí tu enlace M3U8">
+<input id="videoUrl" type="url" placeholder="Pega aquí el enlace M3U8">
+
+<label>Minuto desde donde analizar (segundos)</label>
+<input id="scanStart" type="number" min="0" value="0">
 
 <button id="inspectBtn" onclick="inspectPlaylist()">ANALIZAR TRANSMISIÓN</button>
 <div id="inspectResult" class="result" style="display:none"></div>
 </div>
 
 <div class="card">
-<h2>✂️ Crear mi clip MP4</h2>
-<p class="small">Selecciona el minuto exacto que quieres extraer. Máximo 3 minutos por clip.</p>
+<h2>🧠 Detector de momentos</h2>
+<p class="small">Busca picos de volumen que pueden indicar gritos, aplausos o reacciones. Analiza hasta 15 minutos por prueba.</p>
 
-<div class="row">
-<div>
+<button id="detectBtn" onclick="detectMoments()">DETECTAR MEJORES MOMENTOS</button>
+<div id="detectResult" class="result" style="display:none"></div>
+</div>
+
+<div class="card">
+<h2>✂️ Crear clip manual</h2>
 <label>Inicio (HH:MM:SS)</label>
-<input id="start" type="text" placeholder="00:10:00">
-</div>
-<div>
+<input id="manualStart" placeholder="00:10:00">
 <label>Final (HH:MM:SS)</label>
-<input id="end" type="text" placeholder="00:10:30">
-</div>
-</div>
-
-<button id="downloadBtn" onclick="createClip()">CREAR Y DESCARGAR MP4</button>
-<div id="clipResult" class="result" style="display:none"></div>
+<input id="manualEnd" placeholder="00:10:30">
+<button id="manualBtn" onclick="downloadClip('manualStart','manualEnd',this)">CREAR Y DESCARGAR MP4</button>
+<div id="manualResult" class="result" style="display:none"></div>
 </div>
 
 <p class="small" style="text-align:center">
 INFINITOS CLIP DOWNLOADER ♾️<br>
-Usa transmisiones propias o autorizadas.
+Utiliza transmisiones propias o autorizadas.
 </p>
 </div>
 
@@ -74,13 +78,9 @@ async function inspectPlaylist(){
  const url=document.getElementById("videoUrl").value.trim();
  const result=document.getElementById("inspectResult");
  const btn=document.getElementById("inspectBtn");
-
  result.style.display="block";
 
- if(!url){
-  result.textContent="Pega primero el enlace M3U8.";
-  return;
- }
+ if(!url){result.textContent="Pega primero el enlace M3U8.";return;}
 
  btn.disabled=true;
  btn.textContent="ANALIZANDO...";
@@ -91,44 +91,105 @@ async function inspectPlaylist(){
    headers:{"Content-Type":"application/json"},
    body:JSON.stringify({url})
   });
+  const data=await response.json();
+  if(!response.ok)throw new Error(data.detail||"Error analizando");
+
+  result.innerHTML='<strong class="status">✓ PLAYLIST ENCONTRADA</strong><br>'+
+   'Segmentos: '+data.segments+'<br>'+
+   'Duración: '+Math.floor(data.duration_seconds/60)+' min '+Math.floor(data.duration_seconds%60)+' seg<br>'+
+   'Variantes: '+data.variants;
+ }catch(e){result.textContent="Error: "+e.message;}
+ finally{btn.disabled=false;btn.textContent="ANALIZAR TRANSMISIÓN";}
+}
+
+async function detectMoments(){
+ const url=document.getElementById("videoUrl").value.trim();
+ const start=Number(document.getElementById("scanStart").value||0);
+ const result=document.getElementById("detectResult");
+ const btn=document.getElementById("detectBtn");
+ result.style.display="block";
+
+ if(!url){result.textContent="Primero pega el enlace M3U8.";return;}
+ if(!Number.isInteger(start)||start<0){result.textContent="Escribe un segundo de inicio válido.";return;}
+
+ btn.disabled=true;
+ btn.textContent="ANALIZANDO AUDIO...";
+ result.textContent="Buscando picos de volumen. Puede tardar unos minutos.";
+
+ try{
+  const response=await fetch(API+"/api/detect-moments",{
+   method:"POST",
+   headers:{"Content-Type":"application/json"},
+   body:JSON.stringify({url:url,start_seconds:start})
+  });
 
   const data=await response.json();
-  if(!response.ok) throw new Error(data.detail||"Error analizando playlist");
+  if(!response.ok)throw new Error(data.detail||"Error en el análisis");
 
-  const mins=Math.floor(data.duration_seconds/60);
-  const secs=Math.floor(data.duration_seconds%60);
+  result.innerHTML='<strong class="status">✓ ANÁLISIS TERMINADO</strong><br>'+
+   'Tiempo analizado: '+data.seconds_analyzed+' segundos<br>'+
+   'Momentos encontrados: '+data.moments_found+'<br>'+
+   '<span class="small">'+data.note+'</span>';
 
-  result.innerHTML=
-   '<strong class="status">✓ PLAYLIST ENCONTRADA</strong><br>'+
-   'Segmentos: '+data.segments+'<br>'+
-   'Duración: '+mins+' min '+secs+' seg<br>'+
-   'Variantes: '+data.variants;
+  if(data.moments.length===0){
+   result.innerHTML+='<p>No encontramos picos destacados en este tramo.</p>';
+  }
 
- }catch(error){
-  result.textContent="Error: "+error.message;
+  data.moments.forEach((moment,index)=>{
+   const card=document.createElement("div");
+   card.className="moment";
+
+   const title=document.createElement("strong");
+   title.textContent="MOMENTO "+(index+1);
+
+   const info=document.createElement("p");
+   info.textContent=moment.start+" → "+moment.end+" | Intensidad: "+moment.peak_db+" dB";
+
+   const button=document.createElement("button");
+   button.textContent="DESCARGAR ESTE CLIP";
+   button.onclick=()=>downloadMoment(moment,button);
+
+   card.appendChild(title);
+   card.appendChild(info);
+   card.appendChild(button);
+   result.appendChild(card);
+  });
+
+ }catch(e){
+  result.textContent="Error: "+e.message;
  }finally{
   btn.disabled=false;
-  btn.textContent="ANALIZAR TRANSMISIÓN";
+  btn.textContent="DETECTAR MEJORES MOMENTOS";
  }
 }
 
-async function createClip(){
- const url=document.getElementById("videoUrl").value.trim();
- const start=document.getElementById("start").value.trim();
- const end=document.getElementById("end").value.trim();
- const result=document.getElementById("clipResult");
- const btn=document.getElementById("downloadBtn");
+async function downloadMoment(moment,button){
+ await downloadClipValues(moment.start,moment.end,button);
+}
 
- result.style.display="block";
+async function downloadClip(startId,endId,button){
+ const start=document.getElementById(startId).value.trim();
+ const end=document.getElementById(endId).value.trim();
+ await downloadClipValues(start,end,button);
+}
+
+async function downloadClipValues(start,end,button){
+ const url=document.getElementById("videoUrl").value.trim();
+ const result=document.getElementById("manualResult");
 
  if(!url||!start||!end){
-  result.textContent="Completa el enlace, inicio y final.";
+  if(result){result.style.display="block";result.textContent="Completa el enlace, inicio y final.";}
   return;
  }
 
- btn.disabled=true;
- btn.textContent="CREANDO TU MP4...";
- result.textContent="Procesando fragmento. No cierres esta página.";
+ const original=button.textContent;
+ button.disabled=true;
+ button.textContent="CREANDO MP4...";
+
+ if(result){
+  result.style.display="block";
+  result.textContent="Procesando tu fragmento...";
+ }
 
  try{
   const response=await fetch(API+"/api/create-clip",{
@@ -139,33 +200,31 @@ async function createClip(){
 
   if(!response.ok){
    let message="No se pudo crear el clip.";
-   try{
-    const error=await response.json();
-    message=error.detail||message;
-   }catch(e){}
+   try{const error=await response.json();message=error.detail||message;}catch(e){}
    throw new Error(message);
   }
 
   const blob=await response.blob();
+  if(!blob.size)throw new Error("Archivo vacío.");
 
-  if(!blob.size) throw new Error("El archivo recibido está vacío.");
-
-  const downloadUrl=URL.createObjectURL(blob);
+  const objectUrl=URL.createObjectURL(blob);
   const link=document.createElement("a");
-  link.href=downloadUrl;
+  link.href=objectUrl;
   link.download="infinitos-clip.mp4";
   document.body.appendChild(link);
   link.click();
   link.remove();
+  setTimeout(()=>URL.revokeObjectURL(objectUrl),60000);
 
-  result.innerHTML='<strong class="status">✓ MP4 GENERADO</strong><br>Tu descarga se ha iniciado. Revisa las descargas de tu celular.';
-  setTimeout(()=>URL.revokeObjectURL(downloadUrl),60000);
+  if(result)result.textContent="✓ Descarga iniciada. Revisa los archivos de tu celular.";
+  else alert("Descarga iniciada.");
 
- }catch(error){
-  result.textContent="Error: "+error.message;
+ }catch(e){
+  if(result)result.textContent="Error: "+e.message;
+  else alert("Error: "+e.message);
  }finally{
-  btn.disabled=false;
-  btn.textContent="CREAR Y DESCARGAR MP4";
+  button.disabled=false;
+  button.textContent=original;
  }
 }
 </script>
