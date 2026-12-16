@@ -37,8 +37,8 @@ ALLOWED_HOSTS = {
 BLOCK_SECONDS = 900
 MAX_ANALYSIS_SECONDS = 21600
 MAX_MOMENTS = 10
+MAX_PLAYLIST_BYTES = 8 * 1024 * 1024
 
-# Estado de los análisis en memoria del servidor.
 analysis_tasks = {}
 
 
@@ -81,20 +81,21 @@ def validate_url(url):
     return url.strip()
 
 
+def validate_duration_mode(mode):
+    if mode not in {"30", "45", "60", "mixed"}:
+        raise HTTPException(400, "Duración no válida")
+
+
 def parse_time(value):
     try:
         parts = value.strip().split(":")
 
         if len(parts) == 3:
-            hours, minutes, seconds = parts
-            total = (
-                int(hours) * 3600
-                + int(minutes) * 60
-                + float(seconds)
-            )
+            h, m, s = parts
+            total = int(h) * 3600 + int(m) * 60 + float(s)
         elif len(parts) == 2:
-            minutes, seconds = parts
-            total = int(minutes) * 60 + float(seconds)
+            m, s = parts
+            total = int(m) * 60 + float(s)
         else:
             total = float(value)
 
@@ -109,44 +110,92 @@ def parse_time(value):
 
 def format_time(seconds):
     seconds = max(0, int(seconds))
-    hours = seconds // 3600
-    minutes = (seconds % 3600) // 60
-    secs = seconds % 60
-    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
-
-
-def validate_duration_mode(mode):
-    if mode not in {"30", "45", "60", "mixed"}:
-        raise HTTPException(400, "Duración no válida")
+    h = seconds // 3600
+    m = (seconds % 3600) // 60
+    s = seconds % 60
+    return f"{h:02d}:{m:02d}:{s:02d}"
 
 
 async def get_playlist_info(url):
+    segments = 0
+    duration = 0.0
+    variants = 0
+    total_bytes = 0
+
     try:
+        timeout = httpx.Timeout(
+            connect=10,
+            read=20,
+            write=10,
+            pool=10
+        )
+
         async with httpx.AsyncClient(
-            timeout=30,
+            timeout=timeout,
             follow_redirects=True
         ) as client:
-            response = await client.get(url)
 
-        response.raise_for_status()
-        content = response.text
+            async with client.stream("GET", url) as response:
+                response.raise_for_status()
 
-        if not content.lstrip().startswith("#EXTM3U"):
-            raise HTTPException(400, "Playlist HLS no válida")
+                final_host = urlparse(str(response.url)).hostname
 
-        segments = content.count("#EXTINF:")
-        duration = 0.0
-
-        for line in content.splitlines():
-            if line.startswith("#EXTINF:"):
-                try:
-                    duration += float(
-                        line.split(":")[1].split(",")[0]
+                if final_host not in ALLOWED_HOSTS:
+                    raise HTTPException(
+                        400,
+                        "La playlist redirigió a un dominio no permitido"
                     )
-                except (ValueError, IndexError):
+
+                if not response.headers.get(
+                    "content-type", ""
+                ).lower().startswith(
+                    ("application/vnd.apple.mpegurl", "application/x-mpegurl", "audio/mpegurl", "text/plain")
+                ):
+                    # Algunos servidores entregan M3U8 como text/plain
                     pass
 
-        variants = content.count("#EXT-X-STREAM-INF:")
+                if not response.headers.get("content-length"):
+                    pass
+                elif int(response.headers["content-length"]) > MAX_PLAYLIST_BYTES:
+                    raise HTTPException(
+                        413,
+                        "La playlist supera el tamaño permitido"
+                    )
+
+                first_line = True
+
+                async for line in response.aiter_lines():
+                    total_bytes += len(line.encode("utf-8", errors="ignore")) + 1
+
+                    if total_bytes > MAX_PLAYLIST_BYTES:
+                        raise HTTPException(
+                            413,
+                            "La playlist es demasiado grande"
+                        )
+
+                    line = line.strip()
+
+                    if not line:
+                        continue
+
+                    if first_line:
+                        first_line = False
+                        if not line.startswith("#EXTM3U"):
+                            raise HTTPException(
+                                400,
+                                "Playlist HLS no válida"
+                            )
+
+                    if line.startswith("#EXTINF:"):
+                        try:
+                            value = line.split(":", 1)[1].split(",", 1)[0]
+                            duration += float(value)
+                            segments += 1
+                        except (ValueError, IndexError):
+                            continue
+
+                    elif line.startswith("#EXT-X-STREAM-INF:"):
+                        variants += 1
 
         return {
             "segments": segments,
@@ -156,8 +205,16 @@ async def get_playlist_info(url):
 
     except HTTPException:
         raise
+    except httpx.TimeoutException:
+        raise HTTPException(
+            504,
+            "La playlist tardó demasiado en responder"
+        )
     except httpx.HTTPError:
-        raise HTTPException(502, "No se pudo acceder a la playlist")
+        raise HTTPException(
+            502,
+            "No se pudo acceder a la playlist"
+        )
 
 
 @app.get("/")
@@ -177,6 +234,12 @@ def health():
 async def inspect_playlist(data: PlaylistRequest):
     url = validate_url(data.url)
     info = await get_playlist_info(url)
+
+    if info["segments"] == 0:
+        raise HTTPException(
+            400,
+            "No se encontraron segmentos de video. Comprueba que sea una playlist de medios y no una playlist maestra."
+        )
 
     return {
         "status": "success",
@@ -213,7 +276,7 @@ async def scan_audio(url, start_seconds, duration=900):
 
     levels = []
     buffer = bytearray()
-    bytes_per_second = 8000 * 2
+    bytes_per_second = 16000
 
     try:
         while True:
@@ -234,21 +297,14 @@ async def scan_audio(url, start_seconds, duration=900):
                 if sys.byteorder != "little":
                     samples.byteswap()
 
-                if not samples:
-                    continue
+                if samples:
+                    square_sum = sum(x * x for x in samples)
+                    rms = math.sqrt(square_sum / len(samples))
+                    db = 20 * math.log10(max(rms, 1) / 32768)
+                    levels.append(db)
 
-                square_sum = sum(
-                    sample * sample for sample in samples
-                )
-
-                rms = math.sqrt(square_sum / len(samples))
-                db = 20 * math.log10(max(rms, 1) / 32768)
-
-                levels.append(db)
-
-        # Procesar el último fragmento incompleto.
         if len(buffer) >= 2:
-            usable = len(buffer) - (len(buffer) % 2)
+            usable = len(buffer) - len(buffer) % 2
             samples = array.array("h")
             samples.frombytes(buffer[:usable])
 
@@ -256,9 +312,7 @@ async def scan_audio(url, start_seconds, duration=900):
                 samples.byteswap()
 
             if samples:
-                square_sum = sum(
-                    sample * sample for sample in samples
-                )
+                square_sum = sum(x * x for x in samples)
                 rms = math.sqrt(square_sum / len(samples))
                 levels.append(
                     20 * math.log10(max(rms, 1) / 32768)
@@ -272,7 +326,7 @@ async def scan_audio(url, start_seconds, duration=900):
                 "No se pudo analizar el audio de esta transmisión"
             )
 
-    except Exception:
+    except BaseException:
         if process.returncode is None:
             process.kill()
             await process.wait()
@@ -294,25 +348,15 @@ def detect_regions(levels):
     smooth = []
 
     for i in range(len(levels)):
-        window = levels[
-            max(0, i - 2):min(len(levels), i + 3)
-        ]
+        window = levels[max(0, i - 2):min(len(levels), i + 3)]
         smooth.append(statistics.mean(window))
 
     baseline = statistics.median(smooth)
-    deviations = [
-        abs(value - baseline) for value in smooth
-    ]
+    deviations = [abs(x - baseline) for x in smooth]
     mad = statistics.median(deviations)
 
-    threshold = max(
-        -42,
-        baseline + max(3, mad * 1.5)
-    )
-
-    active = [
-        value >= threshold for value in smooth
-    ]
+    threshold = max(-42, baseline + max(3, mad * 1.5))
+    active = [x >= threshold for x in smooth]
 
     regions = []
     start = None
@@ -342,7 +386,7 @@ def detect_regions(levels):
         average = statistics.mean(values)
 
         active_ratio = sum(
-            1 for value in values if value >= threshold
+            1 for x in values if x >= threshold
         ) / len(values)
 
         score = (
@@ -359,22 +403,16 @@ def detect_regions(levels):
             "score": round(score, 1)
         })
 
-    # Detector de respaldo.
     if not results:
-        window_size = 30
-        step = 15
         candidates = []
 
-        for start in range(0, len(smooth) - 5, step):
-            end = min(len(smooth), start + window_size)
+        for start in range(0, len(smooth) - 5, 15):
+            end = min(len(smooth), start + 30)
             values = smooth[start:end]
 
             average = statistics.mean(values)
             peak = max(values)
-            variation = (
-                statistics.pstdev(values)
-                if len(values) > 1 else 0
-            )
+            variation = statistics.pstdev(values) if len(values) > 1 else 0
 
             score = (
                 max(0, average - baseline) * 0.6
@@ -391,21 +429,15 @@ def detect_regions(levels):
             })
 
         candidates.sort(
-            key=lambda item: item["score"],
+            key=lambda x: x["score"],
             reverse=True
         )
 
         for candidate in candidates:
-            center = (
-                candidate["start"] + candidate["end"]
-            ) // 2
+            center = (candidate["start"] + candidate["end"]) // 2
 
             if all(
-                abs(
-                    center - (
-                        old["start"] + old["end"]
-                    ) // 2
-                ) >= 30
+                abs(center - (old["start"] + old["end"]) // 2) >= 30
                 for old in results
             ):
                 results.append(candidate)
@@ -431,17 +463,11 @@ def build_moment(region, block_start, duration_mode):
         clip_duration = int(duration_mode)
 
     absolute_center = block_start + center
-
-    clip_start = max(
-        0,
-        absolute_center - clip_duration // 2
-    )
-
-    clip_end = clip_start + clip_duration
+    clip_start = max(0, absolute_center - clip_duration // 2)
 
     return {
         "start": format_time(clip_start),
-        "end": format_time(clip_end),
+        "end": format_time(clip_start + clip_duration),
         "duration_seconds": clip_duration,
         "peak_db": round(region["peak"], 1),
         "score": region["score"],
@@ -452,7 +478,7 @@ def build_moment(region, block_start, duration_mode):
 
 def choose_best_moments(candidates):
     candidates.sort(
-        key=lambda item: item["score"],
+        key=lambda x: x["score"],
         reverse=True
     )
 
@@ -471,18 +497,16 @@ def choose_best_moments(candidates):
             break
 
     selected.sort(
-        key=lambda item: item["time_seconds"]
+        key=lambda x: x["time_seconds"]
     )
 
     return selected
 
 
 async def run_full_analysis(task_id, url, duration_mode, total_seconds):
-    total_blocks = math.ceil(
-        total_seconds / BLOCK_SECONDS
-    )
-
     task = analysis_tasks[task_id]
+    total_blocks = math.ceil(total_seconds / BLOCK_SECONDS)
+
     task["status"] = "running"
     task["total_blocks"] = total_blocks
     task["current_block"] = 0
@@ -495,24 +519,18 @@ async def run_full_analysis(task_id, url, duration_mode, total_seconds):
     try:
         for block_index in range(total_blocks):
             block_start = block_index * BLOCK_SECONDS
-            remaining = total_seconds - block_start
-            block_duration = min(BLOCK_SECONDS, remaining)
+            block_duration = min(
+                BLOCK_SECONDS,
+                total_seconds - block_start
+            )
 
             task["current_block"] = block_index + 1
-            task["progress_percent"] = round(
-                block_index / total_blocks * 100
-            )
             task["message"] = (
-                f"Analizando bloque {block_index + 1} "
-                f"de {total_blocks}"
+                f"Analizando bloque {block_index + 1} de {total_blocks}"
             )
 
             levels = await asyncio.wait_for(
-                scan_audio(
-                    url,
-                    block_start,
-                    block_duration
-                ),
+                scan_audio(url, block_start, block_duration),
                 timeout=240
             )
 
@@ -529,21 +547,17 @@ async def run_full_analysis(task_id, url, duration_mode, total_seconds):
                     )
                 )
 
-            # Actualizar resultados provisionales.
             task["moments"] = choose_best_moments(
                 candidates.copy()
             )
-
+            task["moments_found"] = len(task["moments"])
             task["seconds_analyzed"] = seconds_analyzed
-
             task["progress_percent"] = round(
                 (block_index + 1) / total_blocks * 100
             )
 
-        final_moments = choose_best_moments(candidates)
-
-        task["moments"] = final_moments
-        task["moments_found"] = len(final_moments)
+        task["moments"] = choose_best_moments(candidates)
+        task["moments_found"] = len(task["moments"])
         task["seconds_analyzed"] = seconds_analyzed
         task["status"] = "completed"
         task["progress_percent"] = 100
@@ -567,7 +581,7 @@ async def start_full_analysis(data: FullAnalysisRequest):
     info = await get_playlist_info(url)
     total_seconds = info["duration_seconds"]
 
-    if total_seconds <= 0:
+    if info["segments"] == 0 or total_seconds <= 0:
         raise HTTPException(
             400,
             "No se pudo determinar la duración de la transmisión"
@@ -586,9 +600,7 @@ async def start_full_analysis(data: FullAnalysisRequest):
         "status": "queued",
         "message": "Preparando análisis",
         "current_block": 0,
-        "total_blocks": math.ceil(
-            total_seconds / BLOCK_SECONDS
-        ),
+        "total_blocks": math.ceil(total_seconds / BLOCK_SECONDS),
         "progress_percent": 0,
         "total_seconds": total_seconds,
         "seconds_analyzed": 0,
@@ -610,9 +622,7 @@ async def start_full_analysis(data: FullAnalysisRequest):
         "message": "Análisis completo iniciado",
         "task_id": task_id,
         "total_seconds": total_seconds,
-        "total_blocks": math.ceil(
-            total_seconds / BLOCK_SECONDS
-        )
+        "total_blocks": math.ceil(total_seconds / BLOCK_SECONDS)
     }
 
 
@@ -652,15 +662,10 @@ async def detect_moments(data: DetectRequest):
             "El análisis tardó demasiado. Prueba otro tramo."
         )
 
-    baseline = statistics.median(levels)
     regions = detect_regions(levels)
 
     moments = [
-        build_moment(
-            region,
-            data.start_seconds,
-            data.duration_mode
-        )
+        build_moment(region, data.start_seconds, data.duration_mode)
         for region in regions
     ]
 
@@ -670,12 +675,12 @@ async def detect_moments(data: DetectRequest):
         "status": "success",
         "message": "Análisis de actividad terminado",
         "seconds_analyzed": len(levels),
-        "baseline_db": round(baseline, 1),
+        "baseline_db": round(statistics.median(levels), 1),
         "moments_found": len(moments),
         "moments": moments,
         "note": (
-            "Se analizan picos y actividad relativa. "
-            "No se reconocen todavía palabras, risas ni emociones."
+            "Se analizan picos e intensidad de audio. "
+            "Todavía no se reconocen palabras, risas ni emociones."
         )
     }
 
@@ -708,10 +713,8 @@ async def create_clip(data: ClipRequest):
             "FFmpeg no está disponible"
         )
 
-    file_descriptor, output_path = tempfile.mkstemp(
-        suffix=".mp4"
-    )
-    os.close(file_descriptor)
+    fd, output_path = tempfile.mkstemp(suffix=".mp4")
+    os.close(fd)
 
     command = [
         ffmpeg,
@@ -740,7 +743,7 @@ async def create_clip(data: ClipRequest):
         )
 
         try:
-            stdout, stderr = await asyncio.wait_for(
+            _, stderr = await asyncio.wait_for(
                 process.communicate(),
                 timeout=240
             )
@@ -753,10 +756,7 @@ async def create_clip(data: ClipRequest):
             )
 
         if process.returncode != 0:
-            error = stderr.decode(
-                errors="replace"
-            )[-1200:]
-
+            error = stderr.decode(errors="replace")[-1000:]
             raise HTTPException(
                 502,
                 "Error creando MP4: " + error
