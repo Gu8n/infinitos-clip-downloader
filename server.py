@@ -1,28 +1,23 @@
-
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, HttpUrl
-import httpx
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 from urllib.parse import urlparse
+import httpx
 
 app = FastAPI(title="INFINITOS CLIP DOWNLOADER")
 
-ALLOWED_DOMAINS = ("gosh.com", "gosh6.app")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["https://gu8n.github.io"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
-def check_url(url):
-    parsed = urlparse(str(url))
-    host = (parsed.hostname or "").lower()
-
-    if parsed.scheme != "https":
-        raise HTTPException(400, "Solo se permiten enlaces HTTPS")
-
-    if not any(
-        host == domain or host.endswith("." + domain)
-        for domain in ALLOWED_DOMAINS
-    ):
-        raise HTTPException(403, "Dominio no autorizado")
 
 class PlaylistRequest(BaseModel):
-    url: HttpUrl
+    url: str
+
 
 @app.get("/")
 def home():
@@ -31,62 +26,58 @@ def home():
         "status": "Servidor funcionando"
     }
 
+
 @app.get("/health")
 def health():
     return {"status": "ok"}
 
+
 @app.post("/api/inspect-playlist")
 async def inspect_playlist(data: PlaylistRequest):
-    url = str(data.url)
-    check_url(url)
+    url = data.url.strip()
+    parsed = urlparse(url)
+
+    if parsed.scheme != "https":
+        raise HTTPException(400, "La URL debe usar HTTPS")
+
+    if parsed.hostname not in ["gosh.com", "www.gosh.com", "gosh6.app", "video.gosh6.app"]:
+        raise HTTPException(400, "Dominio no permitido")
+
+    if not parsed.path.lower().endswith(".m3u8") and ".m3u8/" not in parsed.path.lower():
+        raise HTTPException(400, "Debes proporcionar una URL M3U8 directa")
 
     try:
         async with httpx.AsyncClient(
-            follow_redirects=True,
-            timeout=20
+            timeout=25,
+            follow_redirects=True
         ) as client:
-            response = await client.get(
-                url,
-                headers={"User-Agent": "Mozilla/5.0"}
-            )
+            response = await client.get(url)
 
-        check_url(str(response.url))
         response.raise_for_status()
+        content = response.text
 
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(502, f"No se pudo consultar la lista: {e}")
+        if not content.lstrip().startswith("#EXTM3U"):
+            raise HTTPException(400, "El enlace no contiene una playlist HLS válida")
 
-    content = response.text
+        segments = content.count("#EXTINF:")
+        duration = 0.0
 
-    if not content.lstrip().startswith("#EXTM3U"):
-        raise HTTPException(400, "El enlace no contiene una playlist HLS válida")
+        for line in content.splitlines():
+            if line.startswith("#EXTINF:"):
+                try:
+                    duration += float(line.split(":")[1].split(",")[0])
+                except (ValueError, IndexError):
+                    pass
 
-    lines = [line.strip() for line in content.splitlines()]
-    segments = [
-        line for line in lines
-        if line and not line.startswith("#")
-    ]
+        variants = content.count("#EXT-X-STREAM-INF:")
 
-    durations = []
-    for line in lines:
-        if line.startswith("#EXTINF:"):
-            try:
-                durations.append(float(line.split(":")[1].split(",")[0]))
-            except (ValueError, IndexError):
-                pass
+        return {
+            "status": "success",
+            "message": "Playlist encontrada",
+            "segments": segments,
+            "duration_seconds": round(duration, 2),
+            "variants": variants
+        }
 
-    variants = sum(
-        1 for line in lines
-        if line.startswith("#EXT-X-STREAM-INF:")
-    )
-
-    return {
-        "valid": True,
-        "segments": len(segments),
-        "duration_seconds": round(sum(durations), 2),
-        "variants": variants,
-        "playlist_type": "master" if variants else "media"
-    }
-  
+    except httpx.HTTPError:
+        raise HTTPException(502, "No se pudo acceder a la playlist")
