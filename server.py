@@ -16,7 +16,6 @@ from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 import httpx
 
-
 app = FastAPI(title="INFINITOS CLIP DOWNLOADER")
 
 app.add_middleware(
@@ -247,7 +246,6 @@ def detect_regions(levels):
     if len(levels) < 3:
         return []
 
-    # Suavizar cambios bruscos de volumen.
     smooth = []
 
     for i in range(len(levels)):
@@ -255,23 +253,13 @@ def detect_regions(levels):
         smooth.append(statistics.mean(window))
 
     baseline = statistics.median(smooth)
-
-    deviations = [
-        abs(value - baseline) for value in smooth
-    ]
-
+    deviations = [abs(value - baseline) for value in smooth]
     mad = statistics.median(deviations)
 
-    threshold = max(
-        -38,
-        baseline + max(5, mad * 2.5)
-    )
+    threshold = max(-42, baseline + max(3, mad * 1.5))
 
-    active = [
-        value >= threshold for value in smooth
-    ]
+    active = [value >= threshold for value in smooth]
 
-    # Unir momentos cercanos aunque exista una pausa breve.
     regions = []
     start = None
     last_active = None
@@ -296,19 +284,15 @@ def detect_regions(levels):
 
     for start, end in regions:
         values = smooth[start:end + 1]
-
         peak = max(values)
         average = statistics.mean(values)
         active_ratio = sum(
             1 for value in values if value >= threshold
         ) / len(values)
 
-        strength = max(0, peak - baseline)
-        activity = max(0, average - baseline)
-
         score = (
-            strength * 0.55
-            + activity * 0.30
+            max(0, peak - baseline) * 0.55
+            + max(0, average - baseline) * 0.30
             + active_ratio * 10
         )
 
@@ -319,6 +303,54 @@ def detect_regions(levels):
             "average": average,
             "score": round(score, 1)
         })
+
+    # DETECTOR DE RESPALDO:
+    # Si no hay picos, buscar ventanas con actividad relativa alta.
+    if not results:
+        window_size = 30
+        step = 15
+        candidates = []
+
+        for start in range(0, len(smooth) - 5, step):
+            end = min(len(smooth), start + window_size)
+            values = smooth[start:end]
+
+            average = statistics.mean(values)
+            peak = max(values)
+            variation = statistics.pstdev(values) if len(values) > 1 else 0
+
+            score = (
+                max(0, average - baseline) * 0.6
+                + variation * 1.5
+                + max(0, peak - average) * 0.3
+            )
+
+            candidates.append({
+                "start": start,
+                "end": end - 1,
+                "peak": peak,
+                "average": average,
+                "score": round(score, 1)
+            })
+
+        candidates.sort(
+            key=lambda item: item["score"],
+            reverse=True
+        )
+
+        for candidate in candidates:
+            center = (candidate["start"] + candidate["end"]) // 2
+
+            if all(
+                abs(
+                    center - (old["start"] + old["end"]) // 2
+                ) >= 30
+                for old in results
+            ):
+                results.append(candidate)
+
+            if len(results) >= 10:
+                break
 
     return results
 
@@ -347,7 +379,6 @@ async def detect_moments(data: DetectRequest):
     baseline = statistics.median(levels)
     regions = detect_regions(levels)
 
-    # Priorizar eventos con mayor puntuación.
     regions.sort(
         key=lambda item: item["score"],
         reverse=True
@@ -407,14 +438,14 @@ async def detect_moments(data: DetectRequest):
 
     return {
         "status": "success",
-        "message": "Análisis inteligente de actividad terminado",
+        "message": "Análisis de actividad terminado",
         "seconds_analyzed": len(levels),
         "baseline_db": round(baseline, 1),
         "moments_found": len(moments),
         "moments": moments,
         "note": (
-            "El detector agrupa actividad e intensidad del audio. "
-            "Todavía no reconoce palabras, risas ni emociones."
+            "Se analizan picos y actividad relativa. "
+            "No se reconocen todavía palabras, risas ni emociones."
         )
     }
 
