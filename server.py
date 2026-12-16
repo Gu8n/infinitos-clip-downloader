@@ -48,6 +48,7 @@ class ClipRequest(BaseModel):
 class DetectRequest(BaseModel):
     url: str
     start_seconds: int = Field(default=0, ge=0)
+    duration_mode: str = "mixed"
 
 
 def validate_url(url):
@@ -242,12 +243,95 @@ async def scan_audio(url, start_seconds):
     return levels
 
 
+def detect_regions(levels):
+    if len(levels) < 3:
+        return []
+
+    # Suavizar cambios bruscos de volumen.
+    smooth = []
+
+    for i in range(len(levels)):
+        window = levels[max(0, i - 2):min(len(levels), i + 3)]
+        smooth.append(statistics.mean(window))
+
+    baseline = statistics.median(smooth)
+
+    deviations = [
+        abs(value - baseline) for value in smooth
+    ]
+
+    mad = statistics.median(deviations)
+
+    threshold = max(
+        -38,
+        baseline + max(5, mad * 2.5)
+    )
+
+    active = [
+        value >= threshold for value in smooth
+    ]
+
+    # Unir momentos cercanos aunque exista una pausa breve.
+    regions = []
+    start = None
+    last_active = None
+
+    for i, is_active in enumerate(active):
+        if is_active:
+            if start is None:
+                start = i
+            last_active = i
+
+        elif start is not None and i - last_active > 5:
+            if last_active - start + 1 >= 2:
+                regions.append((start, last_active))
+            start = None
+            last_active = None
+
+    if start is not None and last_active is not None:
+        if last_active - start + 1 >= 2:
+            regions.append((start, last_active))
+
+    results = []
+
+    for start, end in regions:
+        values = smooth[start:end + 1]
+
+        peak = max(values)
+        average = statistics.mean(values)
+        active_ratio = sum(
+            1 for value in values if value >= threshold
+        ) / len(values)
+
+        strength = max(0, peak - baseline)
+        activity = max(0, average - baseline)
+
+        score = (
+            strength * 0.55
+            + activity * 0.30
+            + active_ratio * 10
+        )
+
+        results.append({
+            "start": start,
+            "end": end,
+            "peak": peak,
+            "average": average,
+            "score": round(score, 1)
+        })
+
+    return results
+
+
 @app.post("/api/detect-moments")
 async def detect_moments(data: DetectRequest):
     url = validate_url(data.url)
 
     if data.start_seconds > 86400:
         raise HTTPException(400, "El inicio supera el límite permitido")
+
+    if data.duration_mode not in {"30", "45", "60", "mixed"}:
+        raise HTTPException(400, "Duración no válida")
 
     try:
         levels = await asyncio.wait_for(
@@ -261,54 +345,77 @@ async def detect_moments(data: DetectRequest):
         )
 
     baseline = statistics.median(levels)
-    threshold = max(-35, baseline + 7)
+    regions = detect_regions(levels)
 
-    peaks = []
-
-    for i in range(1, len(levels) - 1):
-        if (
-            levels[i] >= threshold
-            and levels[i] >= levels[i - 1]
-            and levels[i] >= levels[i + 1]
-        ):
-            peaks.append((i, levels[i]))
-
-    # Priorizar los picos más fuertes y evitar repeticiones cercanas.
-    peaks.sort(key=lambda item: item[1], reverse=True)
+    # Priorizar eventos con mayor puntuación.
+    regions.sort(
+        key=lambda item: item["score"],
+        reverse=True
+    )
 
     selected = []
 
-    for second, db in peaks:
-        if all(abs(second - old_second) >= 8 for old_second, _ in selected):
-            selected.append((second, db))
+    for region in regions:
+        center = (region["start"] + region["end"]) // 2
+
+        if all(
+            abs(center - old["center"]) >= 20
+            for old in selected
+        ):
+            region["center"] = center
+            selected.append(region)
 
         if len(selected) >= 10:
             break
 
-    selected.sort(key=lambda item: item[0])
+    selected.sort(key=lambda item: item["center"])
 
     moments = []
 
-    for second, db in selected:
-        absolute_second = data.start_seconds + second
-        clip_start = max(0, absolute_second - 5)
-        clip_end = absolute_second + 10
+    for region in selected:
+        center = region["center"]
+        event_duration = region["end"] - region["start"] + 1
+
+        if data.duration_mode == "mixed":
+            if event_duration >= 20 and region["score"] >= 15:
+                clip_duration = 60
+            elif event_duration >= 10:
+                clip_duration = 45
+            else:
+                clip_duration = 30
+        else:
+            clip_duration = int(data.duration_mode)
+
+        absolute_center = data.start_seconds + center
+
+        clip_start = max(
+            0,
+            absolute_center - clip_duration // 2
+        )
+
+        clip_end = clip_start + clip_duration
 
         moments.append({
             "start": format_time(clip_start),
             "end": format_time(clip_end),
-            "peak_db": round(db, 1),
-            "time_seconds": absolute_second
+            "duration_seconds": clip_duration,
+            "peak_db": round(region["peak"], 1),
+            "score": region["score"],
+            "time_seconds": absolute_center,
+            "event_seconds": event_duration
         })
 
     return {
         "status": "success",
-        "message": "Análisis de intensidad de audio terminado",
+        "message": "Análisis inteligente de actividad terminado",
         "seconds_analyzed": len(levels),
         "baseline_db": round(baseline, 1),
         "moments_found": len(moments),
         "moments": moments,
-        "note": "Son picos de volumen, no reconocimiento de risas o emociones."
+        "note": (
+            "El detector agrupa actividad e intensidad del audio. "
+            "Todavía no reconoce palabras, risas ni emociones."
+        )
     }
 
 
@@ -377,7 +484,10 @@ async def create_clip(data: ClipRequest):
             error = stderr.decode(errors="replace")[-1200:]
             raise HTTPException(502, "Error creando MP4: " + error)
 
-        if not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
+        if (
+            not os.path.exists(output_path)
+            or os.path.getsize(output_path) == 0
+        ):
             raise HTTPException(502, "El MP4 quedó vacío")
 
         return FileResponse(
