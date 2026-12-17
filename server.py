@@ -1,4 +1,3 @@
-
 import asyncio
 import os
 import shutil
@@ -8,6 +7,8 @@ import statistics
 import array
 import sys
 import uuid
+import base64
+import json
 
 from urllib.parse import urlparse
 from fastapi import FastAPI, HTTPException
@@ -38,6 +39,8 @@ BLOCK_SECONDS = 900
 MAX_ANALYSIS_SECONDS = 21600
 MAX_MOMENTS = 10
 MAX_PLAYLIST_BYTES = 8 * 1024 * 1024
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+GEMINI_AUDIO_MAX_BYTES = 18 * 1024 * 1024
 
 analysis_tasks = {}
 
@@ -471,7 +474,38 @@ def build_moment(region, block_start, duration_mode):
         "peak_db": round(region["peak"], 1),
         "score": region["score"],
         "time_seconds": absolute_center,
-        "event_seconds": event_duration
+        "event_seconds": event_duration,
+        "source": "audio"
+    }
+
+
+def build_gemini_moment(item, block_start, duration_mode):
+    center = block_start + item["time_seconds"]
+
+    if duration_mode == "mixed":
+        if item["score"] >= 80:
+            clip_duration = 60
+        elif item["score"] >= 60:
+            clip_duration = 45
+        else:
+            clip_duration = 30
+    else:
+        clip_duration = int(duration_mode)
+
+    clip_start = max(0, center - clip_duration // 2)
+
+    return {
+        "start": format_time(clip_start),
+        "end": format_time(clip_start + clip_duration),
+        "duration_seconds": clip_duration,
+        "peak_db": None,
+        "score": item["score"],
+        "time_seconds": center,
+        "event_seconds": 0,
+        "category": item["category"],
+        "description": item["description"],
+        "quote": item["quote"],
+        "source": "gemini"
     }
 
 
@@ -502,6 +536,180 @@ def choose_best_moments(candidates):
     return selected
 
 
+async def analyze_audio_with_gemini(url, start_seconds, duration=BLOCK_SECONDS):
+    """Extrae un bloque de audio y detecta momentos hablados con Gemini."""
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise RuntimeError("Falta configurar GEMINI_API_KEY en Render")
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("FFmpeg no está disponible para Gemini")
+
+    fd, audio_path = tempfile.mkstemp(suffix=".mp3")
+    os.close(fd)
+
+    command = [
+        ffmpeg,
+        "-y",
+        "-hide_banner",
+        "-loglevel", "error",
+        "-ss", str(start_seconds),
+        "-i", url,
+        "-t", str(duration),
+        "-vn",
+        "-ac", "1",
+        "-ar", "16000",
+        "-b:a", "32k",
+        "-f", "mp3",
+        audio_path
+    ]
+
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *command,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE
+        )
+
+        try:
+            _, stderr = await asyncio.wait_for(
+                process.communicate(),
+                timeout=300
+            )
+        except asyncio.TimeoutError:
+            process.kill()
+            await process.communicate()
+            raise RuntimeError("La extracción de audio para Gemini tardó demasiado")
+
+        if process.returncode != 0 or not os.path.exists(audio_path):
+            detail = stderr.decode(errors="replace")[-300:]
+            raise RuntimeError("No se pudo extraer audio para Gemini: " + detail)
+
+        file_size = os.path.getsize(audio_path)
+        if file_size == 0:
+            raise RuntimeError("El tramo de audio extraído está vacío")
+        if file_size > GEMINI_AUDIO_MAX_BYTES:
+            raise RuntimeError("El audio supera el tamaño seguro para Gemini")
+
+        with open(audio_path, "rb") as audio_file:
+            audio_b64 = base64.b64encode(audio_file.read()).decode("ascii")
+
+        prompt = f"""
+Analiza el audio completo de esta transmisión, de aproximadamente {duration} segundos.
+Identifica momentos que puedan convertirse en clips interesantes:
+- bromas, chistes y conversaciones graciosas;
+- risas, carcajadas y reacciones espontáneas;
+- gritos, sorpresa, emoción y celebraciones;
+- discusiones llamativas, frases inesperadas y respuestas ingeniosas.
+
+No inventes palabras ni acontecimientos. Si no hay momentos claros, devuelve una lista vacía.
+Devuelve exclusivamente JSON válido, sin Markdown, con esta estructura:
+{{
+  "moments": [
+    {{
+      "time_seconds": 123,
+      "category": "humor|risa|reaccion|emocion|conversacion",
+      "description": "Descripción breve y fiel a lo que se oye",
+      "quote": "Frase corta realmente audible o cadena vacía",
+      "score": 75
+    }}
+  ]
+}}
+time_seconds es el segundo aproximado desde el INICIO de este archivo, entre 0 y {duration}.
+score es un entero de 0 a 100 según el interés del momento para redes sociales.
+Máximo 8 momentos. No repitas momentos ni incluyas silencios.
+"""
+
+        endpoint = (
+            "https://generativelanguage.googleapis.com/v1beta/"
+            f"models/{GEMINI_MODEL}:generateContent"
+        )
+
+        payload = {
+            "contents": [{
+                "parts": [
+                    {"text": prompt},
+                    {
+                        "inline_data": {
+                            "mime_type": "audio/mpeg",
+                            "data": audio_b64
+                        }
+                    }
+                ]
+            }],
+            "generationConfig": {
+                "temperature": 0.1,
+                "maxOutputTokens": 3000,
+                "responseMimeType": "application/json"
+            }
+        }
+
+        async with httpx.AsyncClient(timeout=300) as client:
+            response = await client.post(
+                endpoint,
+                headers={"x-goog-api-key": api_key},
+                json=payload
+            )
+
+        if response.status_code != 200:
+            raise RuntimeError(
+                f"Gemini devolvió HTTP {response.status_code}: {response.text[:400]}"
+            )
+
+        result = response.json()
+        answer = (
+            result.get("candidates", [{}])[0]
+            .get("content", {})
+            .get("parts", [{}])[0]
+            .get("text", "")
+        ).strip()
+
+        if not answer:
+            raise RuntimeError("Gemini no devolvió resultados de audio")
+
+        fence = "`" * 3
+        if answer.startswith(fence):
+            answer = answer.split("\n", 1)[-1]
+            if answer.endswith(fence):
+                answer = answer[:-3].strip()
+
+        parsed = json.loads(answer)
+        raw_moments = parsed.get("moments", [])
+
+        if not isinstance(raw_moments, list):
+            raise RuntimeError("Gemini devolvió un formato de momentos no válido")
+
+        moments = []
+
+        for item in raw_moments[:8]:
+            if not isinstance(item, dict):
+                continue
+
+            try:
+                offset = float(item.get("time_seconds"))
+                score = int(float(item.get("score", 0)))
+            except (TypeError, ValueError):
+                continue
+
+            if offset < 0 or offset >= duration or score < 35:
+                continue
+
+            moments.append({
+                "time_seconds": round(offset),
+                "category": str(item.get("category", "conversacion"))[:40],
+                "description": str(item.get("description", ""))[:300],
+                "quote": str(item.get("quote", ""))[:220],
+                "score": max(0, min(100, score))
+            })
+
+        return moments
+
+    finally:
+        if os.path.exists(audio_path):
+            os.remove(audio_path)
+
+
 async def run_full_analysis(task_id, url, duration_mode, total_seconds):
     task = analysis_tasks[task_id]
     total_blocks = math.ceil(total_seconds / BLOCK_SECONDS)
@@ -511,6 +719,8 @@ async def run_full_analysis(task_id, url, duration_mode, total_seconds):
     task["current_block"] = 0
     task["progress_percent"] = 0
     task["moments"] = []
+    task["gemini_moments_found"] = 0
+    task["gemini_status"] = "pending"
 
     candidates = []
     seconds_analyzed = 0
@@ -546,9 +756,28 @@ async def run_full_analysis(task_id, url, duration_mode, total_seconds):
                     )
                 )
 
-            task["moments"] = choose_best_moments(
-                candidates.copy()
-            )
+            # Gemini examina el mismo bloque buscando voz, humor y reacciones.
+            try:
+                gemini_items = await analyze_audio_with_gemini(
+                    url,
+                    block_start,
+                    block_duration
+                )
+
+                for item in gemini_items:
+                    candidates.append(
+                        build_gemini_moment(item, block_start, duration_mode)
+                    )
+
+                task["gemini_moments_found"] += len(gemini_items)
+                task["gemini_status"] = "active"
+                task.pop("gemini_message", None)
+
+            except Exception as gemini_error:
+                task["gemini_status"] = "partial"
+                task["gemini_message"] = str(gemini_error)[:300]
+
+            task["moments"] = choose_best_moments(candidates.copy())
             task["moments_found"] = len(task["moments"])
             task["seconds_analyzed"] = seconds_analyzed
             task["progress_percent"] = round(
@@ -560,7 +789,13 @@ async def run_full_analysis(task_id, url, duration_mode, total_seconds):
         task["seconds_analyzed"] = seconds_analyzed
         task["status"] = "completed"
         task["progress_percent"] = 100
-        task["message"] = "Análisis completo terminado"
+
+        if task["gemini_status"] == "active":
+            task["message"] = "Análisis completo con Gemini y detector de audio"
+        elif task["gemini_status"] == "partial":
+            task["message"] = "Análisis terminado; Gemini tuvo errores en algunos bloques"
+        else:
+            task["message"] = "Análisis terminado con detector de audio"
 
     except asyncio.CancelledError:
         task["status"] = "cancelled"
@@ -604,6 +839,8 @@ async def start_full_analysis(data: FullAnalysisRequest):
         "total_seconds": total_seconds,
         "seconds_analyzed": 0,
         "moments_found": 0,
+        "gemini_moments_found": 0,
+        "gemini_status": "pending",
         "moments": []
     }
 
@@ -668,18 +905,41 @@ async def detect_moments(data: DetectRequest):
         for region in regions
     ]
 
+    gemini_status = "active"
+    gemini_message = ""
+
+    try:
+        gemini_items = await analyze_audio_with_gemini(
+            url,
+            data.start_seconds,
+            min(900, len(levels))
+        )
+
+        moments.extend(
+            build_gemini_moment(item, data.start_seconds, data.duration_mode)
+            for item in gemini_items
+        )
+
+    except Exception as gemini_error:
+        gemini_status = "unavailable"
+        gemini_message = str(gemini_error)[:300]
+
     moments = choose_best_moments(moments)
 
     return {
         "status": "success",
-        "message": "Análisis de actividad terminado",
+        "message": "Análisis de audio e IA terminado" if gemini_status == "active" else "Análisis de actividad terminado",
         "seconds_analyzed": len(levels),
         "baseline_db": round(statistics.median(levels), 1),
         "moments_found": len(moments),
         "moments": moments,
+        "gemini_status": gemini_status,
+        "gemini_message": gemini_message,
         "note": (
-            "Se analizan picos e intensidad de audio. "
-            "Todavía no se reconocen palabras, risas ni emociones."
+            "Se combinan picos de audio con análisis de voz y contexto mediante Gemini. "
+            "Los tiempos y las interpretaciones de IA son aproximados."
+            if gemini_status == "active"
+            else "El detector de audio funcionó, pero Gemini no pudo analizar este tramo."
         )
     }
 
@@ -796,7 +1056,7 @@ async def create_clip(data: ClipRequest):
 
 
 # ==========================================
-# INTEGRACIÓN GOOGLE GEMINI
+# PRUEBA DE CONEXION GOOGLE GEMINI
 # ==========================================
 
 @app.get("/api/test-gemini")
@@ -811,7 +1071,7 @@ async def test_gemini():
 
     endpoint = (
         "https://generativelanguage.googleapis.com/v1beta/"
-        "models/gemini-3.5-flash-lite:generateContent"
+        f"models/{GEMINI_MODEL}:generateContent"
     )
 
     payload = {
@@ -858,7 +1118,7 @@ async def test_gemini():
         return {
             "status": "success",
             "message": answer,
-            "model": "gemini-3.5-flash-lite"
+            "model": GEMINI_MODEL
         }
 
     except HTTPException:
