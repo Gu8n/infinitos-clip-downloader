@@ -10,17 +10,17 @@ import uuid
 import base64
 import json
 import time
-
+from pathlib import Path
 from urllib.parse import urlparse
+
+import httpx
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
-import httpx
 
 app = FastAPI(title="INFINITOS CLIP DOWNLOADER")
-
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["https://gu8n.github.io"],
@@ -34,8 +34,10 @@ BLOCK_SECONDS = 900
 MAX_ANALYSIS_SECONDS = 21600
 MAX_MOMENTS = 10
 MAX_PLAYLIST_BYTES = 8 * 1024 * 1024
-GEMINI_MODEL = "gemini-3.5-flash-lite"
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 GEMINI_AUDIO_MAX_BYTES = 18 * 1024 * 1024
+FRAME_INTERVAL = 10
+MAX_FRAMES = 90
 analysis_tasks = {}
 
 
@@ -76,13 +78,11 @@ def validate_duration_mode(mode):
 
 def parse_time(value):
     try:
-        parts = value.strip().split(":")
-        if len(parts) == 3:
-            h, m, s = parts
-            total = int(h) * 3600 + int(m) * 60 + float(s)
-        elif len(parts) == 2:
-            m, s = parts
-            total = int(m) * 60 + float(s)
+        p = value.strip().split(":")
+        if len(p) == 3:
+            total = int(p[0]) * 3600 + int(p[1]) * 60 + float(p[2])
+        elif len(p) == 2:
+            total = int(p[0]) * 60 + float(p[1])
         else:
             total = float(value)
         if total < 0:
@@ -100,7 +100,6 @@ def format_time(seconds):
 async def get_playlist_info(url):
     segments = 0
     duration = 0.0
-    variants = 0
     total_bytes = 0
     timeout = httpx.Timeout(connect=10, read=20, write=10, pool=10)
     try:
@@ -109,7 +108,7 @@ async def get_playlist_info(url):
                 response.raise_for_status()
                 if urlparse(str(response.url)).hostname not in ALLOWED_HOSTS:
                     raise HTTPException(400, "La playlist redirigió a un dominio no permitido")
-                first_line = True
+                first = True
                 async for line in response.aiter_lines():
                     total_bytes += len(line.encode("utf-8", errors="ignore")) + 1
                     if total_bytes > MAX_PLAYLIST_BYTES:
@@ -117,8 +116,8 @@ async def get_playlist_info(url):
                     line = line.strip()
                     if not line:
                         continue
-                    if first_line:
-                        first_line = False
+                    if first:
+                        first = False
                         if not line.startswith("#EXTM3U"):
                             raise HTTPException(400, "Playlist HLS no válida")
                     if line.startswith("#EXTINF:"):
@@ -127,9 +126,7 @@ async def get_playlist_info(url):
                             segments += 1
                         except (ValueError, IndexError):
                             pass
-                    elif line.startswith("#EXT-X-STREAM-INF:"):
-                        variants += 1
-        return {"segments": segments, "duration_seconds": round(duration, 2), "variants": variants}
+        return {"segments": segments, "duration_seconds": round(duration, 2), "variants": 0}
     except HTTPException:
         raise
     except httpx.TimeoutException:
@@ -152,23 +149,36 @@ def health():
 async def inspect_playlist(data: PlaylistRequest):
     info = await get_playlist_info(validate_url(data.url))
     if info["segments"] == 0:
-        raise HTTPException(400, "No se encontraron segmentos de video. Comprueba que sea una playlist de medios.")
+        raise HTTPException(400, "No se encontraron segmentos de video")
     return {"status": "success", "message": "Playlist encontrada", **info}
+
+
+async def run_process(command, timeout=600):
+    process = await asyncio.create_subprocess_exec(
+        *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
+    try:
+        _, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        process.kill()
+        await process.communicate()
+        raise HTTPException(504, "El procesamiento tardó demasiado")
+    if process.returncode != 0:
+        raise HTTPException(502, "FFmpeg: " + stderr.decode(errors="replace")[-700:])
+    return stderr
 
 
 async def scan_audio(url, start_seconds, duration=900, on_progress=None):
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise HTTPException(500, "FFmpeg no está disponible")
-    command = [
-        ffmpeg, "-hide_banner", "-loglevel", "error",
-        "-ss", str(start_seconds), "-i", url, "-t", str(duration),
-        "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"
-    ]
+    command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-ss", str(start_seconds),
+               "-i", url, "-t", str(duration), "-vn", "-ac", "1", "-ar", "8000",
+               "-f", "s16le", "pipe:1"]
     process = await asyncio.create_subprocess_exec(
         *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
     )
-    levels, buffer = [], bytearray()
+    levels, buf = [], bytearray()
     bytes_per_second = 16000
     last_report = time.monotonic()
     try:
@@ -176,45 +186,38 @@ async def scan_audio(url, start_seconds, duration=900, on_progress=None):
             chunk = await process.stdout.read(16000)
             if not chunk:
                 break
-            buffer.extend(chunk)
-            while len(buffer) >= bytes_per_second:
-                raw = buffer[:bytes_per_second]
-                del buffer[:bytes_per_second]
+            buf.extend(chunk)
+            while len(buf) >= bytes_per_second:
+                raw = buf[:bytes_per_second]
+                del buf[:bytes_per_second]
                 samples = array.array("h")
                 samples.frombytes(raw)
                 if sys.byteorder != "little":
                     samples.byteswap()
                 if samples:
-                    rms = math.sqrt(sum(x * x for x in samples) / len(samples))
+                    rms = math.sqrt(sum(x*x for x in samples) / len(samples))
                     levels.append(20 * math.log10(max(rms, 1) / 32768))
-                    if on_progress and time.monotonic() - last_report >= 3:
-                        on_progress(min(len(levels), duration))
-                        last_report = time.monotonic()
-        if len(buffer) >= 2:
-            usable = len(buffer) - len(buffer) % 2
+                if on_progress and time.monotonic() - last_report >= 3:
+                    on_progress(min(len(levels), duration))
+                    last_report = time.monotonic()
+        if len(buf) >= 2:
             samples = array.array("h")
-            samples.frombytes(buffer[:usable])
+            samples.frombytes(buf[:len(buf) - len(buf) % 2])
             if sys.byteorder != "little":
                 samples.byteswap()
             if samples:
-                rms = math.sqrt(sum(x * x for x in samples) / len(samples))
+                rms = math.sqrt(sum(x*x for x in samples) / len(samples))
                 levels.append(20 * math.log10(max(rms, 1) / 32768))
-        if on_progress:
-            on_progress(min(len(levels), duration))
-        try:
-            _, stderr = await asyncio.wait_for(process.communicate(), timeout=30)
-        except asyncio.TimeoutError:
-            process.kill()
-            await process.communicate()
-            raise HTTPException(504, "FFmpeg no terminó correctamente")
+        _, stderr = await asyncio.wait_for(process.communicate(), timeout=30)
         if process.returncode != 0:
-            detail = stderr.decode(errors="replace")[-500:]
-            raise HTTPException(502, "FFmpeg no pudo leer el audio: " + detail)
+            raise HTTPException(502, "FFmpeg no pudo leer el audio: " + stderr.decode(errors="replace")[-500:])
     except BaseException:
         if process.returncode is None:
             process.kill()
             await process.wait()
         raise
+    if on_progress:
+        on_progress(min(len(levels), duration))
     if not levels:
         raise HTTPException(422, "No se encontró audio analizable en este tramo")
     return levels
@@ -223,12 +226,9 @@ async def scan_audio(url, start_seconds, duration=900, on_progress=None):
 def detect_regions(levels):
     if len(levels) < 3:
         return []
-    smooth = [
-        statistics.mean(levels[max(0, i - 2):min(len(levels), i + 3)])
-        for i in range(len(levels))
-    ]
+    smooth = [statistics.mean(levels[max(0, i-2):min(len(levels), i+3)]) for i in range(len(levels))]
     baseline = statistics.median(smooth)
-    mad = statistics.median([abs(x - baseline) for x in smooth])
+    mad = statistics.median([abs(x-baseline) for x in smooth])
     threshold = max(-42, baseline + max(3, mad * 1.5))
     active = [x >= threshold for x in smooth]
     regions, start, last = [], None, None
@@ -237,83 +237,79 @@ def detect_regions(levels):
             if start is None:
                 start = i
             last = i
-        elif start is not None and i - last > 5:
-            if last - start + 1 >= 2:
+        elif start is not None and i-last > 5:
+            if last-start+1 >= 2:
                 regions.append((start, last))
             start = last = None
-    if start is not None and last is not None and last - start + 1 >= 2:
+    if start is not None and last is not None and last-start+1 >= 2:
         regions.append((start, last))
-    results = []
+    out = []
     for a, b in regions:
-        vals = smooth[a:b + 1]
+        vals = smooth[a:b+1]
         peak, avg = max(vals), statistics.mean(vals)
-        ratio = sum(x >= threshold for x in vals) / len(vals)
-        score = max(0, peak - baseline) * .55 + max(0, avg - baseline) * .30 + ratio * 10
-        results.append({"start": a, "end": b, "peak": peak, "average": avg, "score": round(score, 1)})
-    if not results:
-        candidates = []
-        for a in range(0, max(0, len(smooth) - 5), 15):
-            vals = smooth[a:min(len(smooth), a + 30)]
-            if not vals:
-                continue
-            avg, peak = statistics.mean(vals), max(vals)
-            variation = statistics.pstdev(vals) if len(vals) > 1 else 0
-            score = max(0, avg - baseline) * .6 + variation * 1.5 + max(0, peak - avg) * .3
-            candidates.append({"start": a, "end": a + len(vals) - 1, "peak": peak, "average": avg, "score": round(score, 1)})
-        candidates.sort(key=lambda x: x["score"], reverse=True)
-        for candidate in candidates:
-            center = (candidate["start"] + candidate["end"]) // 2
-            if all(abs(center - (old["start"] + old["end"]) // 2) >= 30 for old in results):
-                results.append(candidate)
-            if len(results) >= 10:
-                break
-    return results
+        score = max(0, peak-baseline)*.55 + max(0, avg-baseline)*.30 + 10
+        out.append({"start": a, "end": b, "peak": peak, "score": round(score, 1)})
+    if not out:
+        for a in range(0, max(1, len(smooth)-5), 15):
+            vals = smooth[a:min(len(smooth), a+30)]
+            if vals:
+                score = max(0, statistics.mean(vals)-baseline)*.6 + (statistics.pstdev(vals) if len(vals)>1 else 0)*1.5
+                out.append({"start": a, "end": a+len(vals)-1, "peak": max(vals), "score": round(score, 1)})
+    return out
 
 
-def build_moment(region, block_start, duration_mode):
-    center = (region["start"] + region["end"]) // 2
-    event_duration = region["end"] - region["start"] + 1
-    if duration_mode == "mixed":
-        clip_duration = 60 if event_duration >= 20 and region["score"] >= 15 else 45 if event_duration >= 10 else 30
-    else:
-        clip_duration = int(duration_mode)
-    absolute = block_start + center
-    clip_start = max(0, absolute - clip_duration // 2)
-    return {
-        "start": format_time(clip_start), "end": format_time(clip_start + clip_duration),
-        "duration_seconds": clip_duration, "peak_db": round(region["peak"], 1),
-        "score": region["score"], "time_seconds": absolute,
-        "event_seconds": event_duration, "source": "audio"
-    }
+def make_moment(region, block_start, duration_mode):
+    center = block_start + (region["start"] + region["end"]) // 2
+    length = 60 if duration_mode == "mixed" and region["score"] >= 15 else 45 if duration_mode == "mixed" and region["score"] >= 8 else 30 if duration_mode == "mixed" else int(duration_mode)
+    start = max(0, center-length//2)
+    return {"start": format_time(start), "end": format_time(start+length),
+            "duration_seconds": length, "peak_db": round(region["peak"], 1),
+            "score": region["score"], "time_seconds": center, "source": "audio"}
 
 
-def build_gemini_moment(item, block_start, duration_mode):
-    # time_seconds de Gemini es relativo al bloque; se suma una sola vez.
-    center = block_start + item["time_seconds"]
-    if duration_mode == "mixed":
-        clip_duration = 60 if item["score"] >= 80 else 45 if item["score"] >= 60 else 30
-    else:
-        clip_duration = int(duration_mode)
-    clip_start = max(0, center - clip_duration // 2)
-    return {
-        "start": format_time(clip_start), "end": format_time(clip_start + clip_duration),
-        "duration_seconds": clip_duration, "peak_db": None, "score": item["score"],
-        "time_seconds": center, "event_seconds": 0, "category": item["category"],
-        "description": item["description"], "quote": item["quote"], "source": "gemini"
-    }
-
-
-def choose_best_moments(candidates):
-    selected = []
-    for moment in sorted(candidates, key=lambda x: x["score"], reverse=True):
-        if all(abs(moment["time_seconds"] - old["time_seconds"]) >= 20 for old in selected):
-            selected.append(moment)
-        if len(selected) >= MAX_MOMENTS:
+def choose_best_moments(items):
+    chosen = []
+    for item in sorted(items, key=lambda x: x.get("score", 0), reverse=True):
+        if all(abs(item["time_seconds"]-old["time_seconds"]) >= 25 for old in chosen):
+            chosen.append(item)
+        if len(chosen) >= MAX_MOMENTS:
             break
-    return sorted(selected, key=lambda x: x["time_seconds"])
+    return sorted(chosen, key=lambda x: x["time_seconds"])
 
 
-async def analyze_audio_with_gemini(url, start_seconds, duration=BLOCK_SECONDS):
+async def extract_video_frames(url, start_seconds, duration):
+    """Extrae hasta 90 fotogramas, uno cada 10 segundos, para análisis visual."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("FFmpeg no está disponible para extraer fotogramas")
+    folder = tempfile.mkdtemp(prefix="infinitos_frames_")
+    pattern = os.path.join(folder, "frame_%03d.jpg")
+    command = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+               "-ss", str(start_seconds), "-i", url, "-t", str(duration),
+               "-vf", f"fps=1/{FRAME_INTERVAL},scale=320:-2",
+               "-frames:v", str(MAX_FRAMES), "-q:v", "8", pattern]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *command, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
+        )
+        try:
+            _, err = await asyncio.wait_for(proc.communicate(), timeout=600)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.communicate()
+            raise RuntimeError("La extracción de fotogramas tardó demasiado")
+        if proc.returncode != 0:
+            raise RuntimeError("No se pudieron extraer fotogramas: " + err.decode(errors="replace")[-300:])
+        frames = []
+        for index, path in enumerate(sorted(Path(folder).glob("frame_*.jpg"))[:MAX_FRAMES]):
+            with open(path, "rb") as f:
+                frames.append((index * FRAME_INTERVAL, base64.b64encode(f.read()).decode("ascii")))
+        return frames
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+async def analyze_with_gemini(url, start_seconds, duration=900):
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         raise RuntimeError("Falta configurar GEMINI_API_KEY en Render")
@@ -322,63 +318,63 @@ async def analyze_audio_with_gemini(url, start_seconds, duration=BLOCK_SECONDS):
         raise RuntimeError("FFmpeg no está disponible para Gemini")
     fd, audio_path = tempfile.mkstemp(suffix=".mp3")
     os.close(fd)
-    command = [
-        ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-        "-ss", str(start_seconds), "-i", url, "-t", str(duration),
-        "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k", "-f", "mp3", audio_path
-    ]
+    command = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-ss", str(start_seconds),
+               "-i", url, "-t", str(duration), "-vn", "-ac", "1", "-ar", "16000",
+               "-b:a", "32k", "-f", "mp3", audio_path]
     try:
-        process = await asyncio.create_subprocess_exec(
+        proc = await asyncio.create_subprocess_exec(
             *command, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
         )
         try:
-            _, stderr = await asyncio.wait_for(process.communicate(), timeout=600)
+            _, err = await asyncio.wait_for(proc.communicate(), timeout=600)
         except asyncio.TimeoutError:
-            process.kill()
-            await process.communicate()
+            proc.kill()
+            await proc.communicate()
             raise RuntimeError("La extracción de audio para Gemini tardó demasiado")
-        if process.returncode != 0 or not os.path.exists(audio_path):
-            raise RuntimeError("No se pudo extraer audio para Gemini: " + stderr.decode(errors="replace")[-300:])
-        size = os.path.getsize(audio_path)
-        if size <= 0:
-            raise RuntimeError("El audio extraído está vacío")
-        if size > GEMINI_AUDIO_MAX_BYTES:
-            raise RuntimeError("El audio supera el tamaño permitido para Gemini")
+        if proc.returncode != 0 or not os.path.exists(audio_path):
+            raise RuntimeError("No se pudo extraer el audio: " + err.decode(errors="replace")[-300:])
+        if not 0 < os.path.getsize(audio_path) <= GEMINI_AUDIO_MAX_BYTES:
+            raise RuntimeError("El audio está vacío o supera el tamaño permitido")
         with open(audio_path, "rb") as f:
             audio_b64 = base64.b64encode(f.read()).decode("ascii")
+
+        frames = await extract_video_frames(url, start_seconds, duration)
         prompt = f"""
-Analiza este audio de una transmisión de {duration} segundos. Busca bromas, chistes,
-risas, carcajadas, reacciones espontáneas, gritos, sorpresa, emoción, celebraciones,
-conversaciones llamativas y frases inesperadas. No inventes palabras ni acontecimientos.
-Devuelve exclusivamente JSON con esta estructura:
-{{"moments":[{{"time_seconds":123,"category":"humor|risa|reaccion|emocion|conversacion",
-"description":"Descripción fiel","quote":"Frase audible o cadena vacía","score":75}}]}}
-time_seconds es el segundo desde el inicio del archivo, entre 0 y {duration}.
-score de 0 a 100. Máximo 8 momentos. Si no hay momentos claros, devuelve lista vacía.
+Eres un detector experto de clips virales de transmisiones en vivo. Analiza conjuntamente
+el AUDIO completo y los FOTOGRAMAS VISUALES muestreados cada {FRAME_INTERVAL} segundos.
+Encuentra momentos emocionantes y publicables: batallas entre rivales, retos propuestos,
+aceptados y especialmente RETOS REALMENTE CUMPLIDOS, reacciones fuertes, bromas, tensión,
+risas, bailes, gestos, celebraciones, sorpresas y acciones visuales llamativas.
+No confundas proponer/aceptar un reto con cumplirlo: solo marca reto_cumplido si el audio
+o la secuencia visual da evidencia clara de que la persona lo realizó. Si no hay evidencia,
+usa reto o batalla, no reto_cumplido. No inventes diálogos ni acciones.
+Los tiempos de fotogramas se indican como segundos desde el inicio del bloque. El audio
+también comienza al inicio del bloque. Elige el instante central del evento.
+Devuelve SOLO JSON: {{"moments":[{{"time_seconds":120,"category":"reto_cumplido|reto|batalla|reaccion|humor|risa|baile|celebracion|sorpresa|tension|otro","description":"Qué ocurrió y qué evidencia lo respalda","quote":"Frase audible o vacío","score":90}}]}}
+time_seconds entre 0 y {duration}. score 0-100. Máximo 10 momentos. Si no hay momentos claros,
+devuelve {{"moments":[]}}. Prioriza calidad y evidencia, no cantidad.
 """
+        parts = [{"text": prompt}, {"inline_data": {"mime_type": "audio/mpeg", "data": audio_b64}}]
+        for sec, encoded in frames:
+            parts.append({"text": f"Fotograma correspondiente al segundo {sec} del bloque:"})
+            parts.append({"inline_data": {"mime_type": "image/jpeg", "data": encoded}})
         endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
-        payload = {
-            "contents": [{"parts": [{"text": prompt}, {"inline_data": {"mime_type": "audio/mpeg", "data": audio_b64}}]}],
-            "generationConfig": {"temperature": 0.1, "maxOutputTokens": 3000, "responseMimeType": "application/json"}
-        }
-        async with httpx.AsyncClient(timeout=360) as client:
+        payload = {"contents": [{"parts": parts}],
+                   "generationConfig": {"temperature": 0.1, "maxOutputTokens": 4000, "responseMimeType": "application/json"}}
+        async with httpx.AsyncClient(timeout=600) as client:
             response = await client.post(endpoint, headers={"x-goog-api-key": api_key}, json=payload)
         if response.status_code != 200:
-            raise RuntimeError(f"Gemini HTTP {response.status_code}: {response.text[:400]}")
+            raise RuntimeError(f"Gemini HTTP {response.status_code}: {response.text[:500]}")
         result = response.json()
         answer = result.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "").strip()
-        if not answer:
-            raise RuntimeError("Gemini no devolvió resultados")
         if answer.startswith("```"):
-            answer = answer.split("\n", 1)[-1]
-            if answer.endswith("```"):
-                answer = answer[:-3].strip()
+            answer = answer.split("\n", 1)[-1].removesuffix("```").strip()
         parsed = json.loads(answer)
         raw = parsed.get("moments", [])
         if not isinstance(raw, list):
             raise RuntimeError("Formato de respuesta de Gemini no válido")
         moments = []
-        for item in raw[:8]:
+        for item in raw[:10]:
             if not isinstance(item, dict):
                 continue
             try:
@@ -386,78 +382,77 @@ score de 0 a 100. Máximo 8 momentos. Si no hay momentos claros, devuelve lista 
                 score = int(float(item.get("score", 0)))
             except (TypeError, ValueError):
                 continue
-            if 0 <= offset < duration and 35 <= score <= 100:
-                moments.append({
-                    "time_seconds": round(offset),
-                    "category": str(item.get("category", "conversacion"))[:40],
-                    "description": str(item.get("description", ""))[:300],
-                    "quote": str(item.get("quote", ""))[:220],
-                    "score": score
-                })
-        return moments
+            if 0 <= offset < duration and 40 <= score <= 100:
+                moments.append({"time_seconds": round(offset),
+                                "category": str(item.get("category", "otro"))[:40],
+                                "description": str(item.get("description", ""))[:300],
+                                "quote": str(item.get("quote", ""))[:220],
+                                "score": score})
+        return moments, len(frames)
     finally:
         if os.path.exists(audio_path):
             os.remove(audio_path)
 
 
-async def run_full_analysis(task_id, url, duration_mode, total_seconds):
+def gemini_moment(item, block_start, mode):
+    center = block_start + item["time_seconds"]
+    length = 60 if mode == "mixed" and item["score"] >= 80 else 45 if mode == "mixed" and item["score"] >= 60 else 30 if mode == "mixed" else int(mode)
+    start = max(0, center-length//2)
+    return {"start": format_time(start), "end": format_time(start+length),
+            "duration_seconds": length, "peak_db": None, "score": item["score"],
+            "time_seconds": center, "category": item["category"],
+            "description": item["description"], "quote": item["quote"], "source": "gemini"}
+
+
+async def run_full_analysis(task_id, url, mode, total_seconds):
     task = analysis_tasks[task_id]
     total_blocks = math.ceil(total_seconds / BLOCK_SECONDS)
-    task.update({
-        "status": "running", "total_blocks": total_blocks, "current_block": 0,
-        "progress_percent": 0, "moments": [], "gemini_moments_found": 0,
-        "gemini_status": "pending", "stage": "starting"
-    })
-    candidates, seconds_analyzed = [], 0
+    task.update({"status": "running", "total_blocks": total_blocks, "current_block": 0,
+                 "progress_percent": 0, "moments": [], "gemini_moments_found": 0,
+                 "frames_analyzed": 0, "gemini_status": "pending", "stage": "starting"})
+    candidates, seconds_done = [], 0
     try:
-        for block_index in range(total_blocks):
-            block_start = block_index * BLOCK_SECONDS
-            block_duration = min(BLOCK_SECONDS, total_seconds - block_start)
-            task["current_block"] = block_index + 1
+        for block in range(total_blocks):
+            block_start = block * BLOCK_SECONDS
+            block_duration = min(BLOCK_SECONDS, total_seconds-block_start)
+            task["current_block"] = block+1
             task["stage"] = "audio"
-            task["message"] = f"Analizando audio del bloque {block_index + 1} de {total_blocks}"
+            task["message"] = f"Analizando audio: bloque {block+1}/{total_blocks}"
 
-            def report_audio_progress(done):
-                fraction = min(1.0, done / max(1, block_duration))
-                task["progress_percent"] = min(99, round(((block_index + .75 * fraction) / total_blocks) * 100))
-                task["seconds_analyzed"] = seconds_analyzed + min(int(done), block_duration)
-                task["message"] = f"Analizando audio: bloque {block_index + 1}/{total_blocks} ({int(fraction * 100)}% del bloque)"
+            def progress(done):
+                fraction = min(1, done/max(1, block_duration))
+                task["progress_percent"] = min(99, round(((block + .7*fraction)/total_blocks)*100))
+                task["seconds_analyzed"] = seconds_done + min(int(done), block_duration)
+                task["message"] = f"Analizando audio: bloque {block+1}/{total_blocks} ({int(fraction*100)}%)"
 
-            levels = await asyncio.wait_for(
-                scan_audio(url, block_start, block_duration, on_progress=report_audio_progress),
-                timeout=900
-            )
-            seconds_analyzed += len(levels)
-            task["seconds_analyzed"] = seconds_analyzed
+            levels = await asyncio.wait_for(scan_audio(url, block_start, block_duration, progress), timeout=900)
+            seconds_done += len(levels)
             for region in detect_regions(levels):
-                candidates.append(build_moment(region, block_start, duration_mode))
-
-            task["stage"] = "gemini"
-            task["progress_percent"] = min(99, round(((block_index + .75) / total_blocks) * 100))
-            task["message"] = f"Audio listo. Gemini analiza el bloque {block_index + 1} de {total_blocks}"
+                candidates.append(make_moment(region, block_start, mode))
+            task["stage"] = "gemini_visual_audio"
+            task["message"] = f"Gemini analiza audio y video del bloque {block+1}/{total_blocks}"
             try:
-                items = await analyze_audio_with_gemini(url, block_start, block_duration)
-                candidates.extend(build_gemini_moment(item, block_start, duration_mode) for item in items)
+                items, frame_count = await analyze_with_gemini(url, block_start, block_duration)
+                candidates.extend(gemini_moment(x, block_start, mode) for x in items)
                 task["gemini_moments_found"] += len(items)
+                task["frames_analyzed"] += frame_count
                 task["gemini_status"] = "active"
                 task.pop("gemini_message", None)
             except Exception as err:
                 task["gemini_status"] = "partial"
-                task["gemini_message"] = str(err)[:300]
-
+                task["gemini_message"] = str(err)[:400]
             task["moments"] = choose_best_moments(candidates.copy())
             task["moments_found"] = len(task["moments"])
-            task["progress_percent"] = round((block_index + 1) / total_blocks * 100)
+            task["seconds_analyzed"] = seconds_done
+            task["progress_percent"] = round((block+1)/total_blocks*100)
             task["stage"] = "block_done"
-            task["message"] = f"Bloque {block_index + 1} de {total_blocks} terminado"
-
+            task["message"] = f"Bloque {block+1}/{total_blocks} terminado"
         task["moments"] = choose_best_moments(candidates)
         task["moments_found"] = len(task["moments"])
-        task["seconds_analyzed"] = seconds_analyzed
         task["status"] = "completed"
         task["stage"] = "completed"
         task["progress_percent"] = 100
-        task["message"] = "Análisis completo con Gemini y detector de audio" if task["gemini_status"] == "active" else "Análisis terminado; Gemini tuvo errores en algunos bloques"
+        task["message"] = "Análisis multimodal terminado: audio y fotogramas con Gemini" if task["gemini_status"] == "active" else "Análisis terminado; Gemini tuvo errores en algunos bloques"
     except asyncio.CancelledError:
         task.update({"status": "cancelled", "message": "Análisis cancelado"})
         raise
@@ -470,24 +465,20 @@ async def start_full_analysis(data: FullAnalysisRequest):
     url = validate_url(data.url)
     validate_duration_mode(data.duration_mode)
     info = await get_playlist_info(url)
-    total_seconds = info["duration_seconds"]
-    if info["segments"] == 0 or total_seconds <= 0:
+    total = info["duration_seconds"]
+    if info["segments"] == 0 or total <= 0:
         raise HTTPException(400, "No se pudo determinar la duración de la transmisión")
-    if total_seconds > MAX_ANALYSIS_SECONDS:
+    if total > MAX_ANALYSIS_SECONDS:
         raise HTTPException(400, "La transmisión supera el límite de análisis de 6 horas")
     task_id = str(uuid.uuid4())
-    analysis_tasks[task_id] = {
-        "task_id": task_id, "status": "queued", "message": "Preparando análisis",
-        "current_block": 0, "total_blocks": math.ceil(total_seconds / BLOCK_SECONDS),
-        "progress_percent": 0, "total_seconds": total_seconds, "seconds_analyzed": 0,
-        "moments_found": 0, "gemini_moments_found": 0, "gemini_status": "pending",
-        "stage": "queued", "moments": []
-    }
-    asyncio.create_task(run_full_analysis(task_id, url, data.duration_mode, total_seconds))
-    return {
-        "status": "success", "message": "Análisis completo iniciado", "task_id": task_id,
-        "total_seconds": total_seconds, "total_blocks": math.ceil(total_seconds / BLOCK_SECONDS)
-    }
+    analysis_tasks[task_id] = {"task_id": task_id, "status": "queued", "message": "Preparando análisis",
+        "current_block": 0, "total_blocks": math.ceil(total/BLOCK_SECONDS), "progress_percent": 0,
+        "total_seconds": total, "seconds_analyzed": 0, "moments_found": 0,
+        "gemini_moments_found": 0, "frames_analyzed": 0, "gemini_status": "pending",
+        "stage": "queued", "moments": []}
+    asyncio.create_task(run_full_analysis(task_id, url, data.duration_mode, total))
+    return {"status": "success", "message": "Análisis completo iniciado", "task_id": task_id,
+            "total_seconds": total, "total_blocks": math.ceil(total/BLOCK_SECONDS)}
 
 
 @app.get("/api/analysis-status/{task_id}")
@@ -504,32 +495,27 @@ async def detect_moments(data: DetectRequest):
     if data.start_seconds > 86400:
         raise HTTPException(400, "El inicio supera el límite permitido")
     validate_duration_mode(data.duration_mode)
+    levels = await asyncio.wait_for(scan_audio(url, data.start_seconds, 900), timeout=900)
+    moments = [make_moment(x, data.start_seconds, data.duration_mode) for x in detect_regions(levels)]
+    gemini_status, message, frame_count = "active", "", 0
     try:
-        levels = await asyncio.wait_for(scan_audio(url, data.start_seconds, 900), timeout=900)
-    except asyncio.TimeoutError:
-        raise HTTPException(504, "El análisis tardó demasiado. Prueba otro tramo.")
-    moments = [build_moment(r, data.start_seconds, data.duration_mode) for r in detect_regions(levels)]
-    gemini_status, gemini_message = "active", ""
-    try:
-        items = await analyze_audio_with_gemini(url, data.start_seconds, min(900, len(levels)))
-        moments.extend(build_gemini_moment(item, data.start_seconds, data.duration_mode) for item in items)
+        items, frame_count = await analyze_with_gemini(url, data.start_seconds, min(900, len(levels)))
+        moments.extend(gemini_moment(x, data.start_seconds, data.duration_mode) for x in items)
     except Exception as err:
-        gemini_status, gemini_message = "unavailable", str(err)[:300]
+        gemini_status, message = "unavailable", str(err)[:400]
     moments = choose_best_moments(moments)
-    return {
-        "status": "success", "message": "Análisis de audio e IA terminado" if gemini_status == "active" else "Análisis de actividad terminado",
+    return {"status": "success", "message": "Análisis multimodal terminado" if gemini_status == "active" else "Análisis de actividad terminado",
         "seconds_analyzed": len(levels), "baseline_db": round(statistics.median(levels), 1),
         "moments_found": len(moments), "moments": moments, "gemini_status": gemini_status,
-        "gemini_message": gemini_message,
-        "note": "Se combinan picos de audio con análisis de voz y contexto mediante Gemini. Los tiempos son aproximados." if gemini_status == "active" else "El detector de audio funcionó, pero Gemini no pudo analizar este tramo."
-    }
+        "gemini_message": message, "frames_analyzed": frame_count,
+        "note": "Se combinan audio y fotogramas con Gemini. Los tiempos son aproximados." if gemini_status == "active" else "El detector de audio funcionó, pero Gemini no pudo analizar este tramo."}
 
 
 @app.post("/api/create-clip")
 async def create_clip(data: ClipRequest):
     url = validate_url(data.url)
     start, end = parse_time(data.start), parse_time(data.end)
-    duration = end - start
+    duration = end-start
     if duration <= 0:
         raise HTTPException(400, "El final debe ser posterior al inicio")
     if duration > 180:
@@ -537,54 +523,35 @@ async def create_clip(data: ClipRequest):
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise HTTPException(500, "FFmpeg no está disponible")
-    fd, output_path = tempfile.mkstemp(suffix=".mp4")
+    fd, output = tempfile.mkstemp(suffix=".mp4")
     os.close(fd)
-    command = [
-        ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-        "-ss", str(start), "-i", url, "-t", str(duration),
-        "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264",
-        "-preset", "ultrafast", "-crf", "26", "-c:a", "aac",
-        "-b:a", "128k", "-movflags", "+faststart", output_path
-    ]
+    command = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-ss", str(start),
+        "-i", url, "-t", str(duration), "-map", "0:v:0", "-map", "0:a:0?",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", "-c:a", "aac",
+        "-b:a", "128k", "-movflags", "+faststart", output]
     try:
-        process = await asyncio.create_subprocess_exec(*command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        try:
-            _, stderr = await asyncio.wait_for(process.communicate(), timeout=240)
-        except asyncio.TimeoutError:
-            process.kill()
-            await process.communicate()
-            raise HTTPException(504, "El procesamiento tardó demasiado.")
-        if process.returncode != 0:
-            raise HTTPException(502, "Error creando MP4: " + stderr.decode(errors="replace")[-1000:])
-        if not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
+        await run_process(command, timeout=240)
+        if not os.path.exists(output) or os.path.getsize(output) == 0:
             raise HTTPException(502, "El MP4 quedó vacío")
-        return FileResponse(
-            output_path, media_type="video/mp4", filename="infinitos-clip.mp4",
-            background=BackgroundTask(lambda: os.path.exists(output_path) and os.remove(output_path))
-        )
-    except HTTPException:
-        if os.path.exists(output_path):
-            os.remove(output_path)
-        raise
+        return FileResponse(output, media_type="video/mp4", filename="infinitos-clip.mp4",
+            background=BackgroundTask(lambda: os.path.exists(output) and os.remove(output)))
     except Exception:
-        if os.path.exists(output_path):
-            os.remove(output_path)
-        raise HTTPException(500, "Error procesando el fragmento")
+        if os.path.exists(output):
+            os.remove(output)
+        raise
 
 
 @app.get("/api/test-gemini")
 async def test_gemini():
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
+    key = os.getenv("GEMINI_API_KEY")
+    if not key:
         raise HTTPException(500, "Falta configurar GEMINI_API_KEY en Render")
     endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
-    payload = {
-        "contents": [{"parts": [{"text": "Responde solamente: GEMINI CONECTADO"}]}],
-        "generationConfig": {"temperature": 0, "maxOutputTokens": 30}
-    }
+    payload = {"contents": [{"parts": [{"text": "Responde solamente: GEMINI CONECTADO"}]}],
+               "generationConfig": {"temperature": 0, "maxOutputTokens": 30}}
     try:
         async with httpx.AsyncClient(timeout=40) as client:
-            response = await client.post(endpoint, headers={"x-goog-api-key": api_key}, json=payload)
+            response = await client.post(endpoint, headers={"x-goog-api-key": key}, json=payload)
         if response.status_code != 200:
             raise HTTPException(response.status_code, "Error de Gemini: " + response.text[:500])
         result = response.json()
