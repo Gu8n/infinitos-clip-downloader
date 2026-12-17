@@ -38,6 +38,8 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 GEMINI_AUDIO_MAX_BYTES = 18 * 1024 * 1024
 FRAME_INTERVAL = 10
 MAX_FRAMES = 90
+FRAME_BATCH_SIZE = 15
+GEMINI_TIMEOUT = 180
 analysis_tasks = {}
 
 
@@ -98,9 +100,7 @@ def format_time(seconds):
 
 
 async def get_playlist_info(url):
-    segments = 0
-    duration = 0.0
-    total_bytes = 0
+    segments, duration, total_bytes = 0, 0.0, 0
     timeout = httpx.Timeout(connect=10, read=20, write=10, pool=10)
     try:
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
@@ -278,7 +278,7 @@ def choose_best_moments(items):
 
 
 async def extract_video_frames(url, start_seconds, duration):
-    """Extrae hasta 90 fotogramas, uno cada 10 segundos, para análisis visual."""
+    """Extrae fotogramas muestreados para análisis visual."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("FFmpeg no está disponible para extraer fotogramas")
@@ -309,7 +309,67 @@ async def extract_video_frames(url, start_seconds, duration):
         shutil.rmtree(folder, ignore_errors=True)
 
 
-async def analyze_with_gemini(url, start_seconds, duration=900):
+def parse_gemini_moments(response, duration, source):
+    result = response.json()
+    answer = result.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "").strip()
+    if answer.startswith("```"):
+        answer = answer.split("\n", 1)[-1].removesuffix("```").strip()
+    parsed = json.loads(answer)
+    raw = parsed.get("moments", [])
+    if not isinstance(raw, list):
+        raise RuntimeError("Formato de respuesta de Gemini no válido")
+    moments = []
+    for item in raw[:20]:
+        if not isinstance(item, dict):
+            continue
+        try:
+            offset = float(item.get("time_seconds"))
+            score = int(float(item.get("score", 0)))
+        except (TypeError, ValueError):
+            continue
+        if 0 <= offset < duration and 40 <= score <= 100:
+            moments.append({
+                "time_seconds": round(offset),
+                "category": str(item.get("category", "otro"))[:40],
+                "description": str(item.get("description", ""))[:300],
+                "quote": str(item.get("quote", ""))[:220],
+                "score": score,
+                "source": source
+            })
+    return moments
+
+
+async def gemini_request(client, endpoint, api_key, parts, max_tokens=2500):
+    payload = {
+        "contents": [{"parts": parts}],
+        "generationConfig": {
+            "temperature": 0.1,
+            "maxOutputTokens": max_tokens,
+            "responseMimeType": "application/json"
+        }
+    }
+    last_error = None
+    for attempt in range(3):
+        try:
+            response = await client.post(
+                endpoint, headers={"x-goog-api-key": api_key}, json=payload
+            )
+            if response.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+                await asyncio.sleep(2 * (attempt + 1))
+                continue
+            if response.status_code != 200:
+                raise RuntimeError(f"Gemini HTTP {response.status_code}: {response.text[:350]}")
+            return response
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            last_error = exc
+            if attempt < 2:
+                await asyncio.sleep(2 * (attempt + 1))
+        except Exception:
+            raise
+    raise RuntimeError(f"Gemini no respondió después de 3 intentos: {last_error}")
+
+
+async def analyze_with_gemini(url, start_seconds, duration=900, on_progress=None):
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         raise RuntimeError("Falta configurar GEMINI_API_KEY en Render")
@@ -339,56 +399,60 @@ async def analyze_with_gemini(url, start_seconds, duration=900):
             audio_b64 = base64.b64encode(f.read()).decode("ascii")
 
         frames = await extract_video_frames(url, start_seconds, duration)
-        prompt = f"""
-Eres un detector experto de clips virales de transmisiones en vivo. Analiza conjuntamente
-el AUDIO completo y los FOTOGRAMAS VISUALES muestreados cada {FRAME_INTERVAL} segundos.
-Encuentra momentos emocionantes y publicables: batallas entre rivales, retos propuestos,
-aceptados y especialmente RETOS REALMENTE CUMPLIDOS, reacciones fuertes, bromas, tensión,
-risas, bailes, gestos, celebraciones, sorpresas y acciones visuales llamativas.
-No confundas proponer/aceptar un reto con cumplirlo: solo marca reto_cumplido si el audio
-o la secuencia visual da evidencia clara de que la persona lo realizó. Si no hay evidencia,
-usa reto o batalla, no reto_cumplido. No inventes diálogos ni acciones.
-Los tiempos de fotogramas se indican como segundos desde el inicio del bloque. El audio
-también comienza al inicio del bloque. Elige el instante central del evento.
-Devuelve SOLO JSON: {{"moments":[{{"time_seconds":120,"category":"reto_cumplido|reto|batalla|reaccion|humor|risa|baile|celebracion|sorpresa|tension|otro","description":"Qué ocurrió y qué evidencia lo respalda","quote":"Frase audible o vacío","score":90}}]}}
-time_seconds entre 0 y {duration}. score 0-100. Máximo 10 momentos. Si no hay momentos claros,
-devuelve {{"moments":[]}}. Prioriza calidad y evidencia, no cantidad.
-"""
-        parts = [{"text": prompt}, {"inline_data": {"mime_type": "audio/mpeg", "data": audio_b64}}]
-        for sec, encoded in frames:
-            parts.append({"text": f"Fotograma correspondiente al segundo {sec} del bloque:"})
-            parts.append({"inline_data": {"mime_type": "image/jpeg", "data": encoded}})
         endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
-        payload = {"contents": [{"parts": parts}],
-                   "generationConfig": {"temperature": 0.1, "maxOutputTokens": 4000, "responseMimeType": "application/json"}}
-        async with httpx.AsyncClient(timeout=600) as client:
-            response = await client.post(endpoint, headers={"x-goog-api-key": api_key}, json=payload)
-        if response.status_code != 200:
-            raise RuntimeError(f"Gemini HTTP {response.status_code}: {response.text[:500]}")
-        result = response.json()
-        answer = result.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "").strip()
-        if answer.startswith("```"):
-            answer = answer.split("\n", 1)[-1].removesuffix("```").strip()
-        parsed = json.loads(answer)
-        raw = parsed.get("moments", [])
-        if not isinstance(raw, list):
-            raise RuntimeError("Formato de respuesta de Gemini no válido")
+        audio_prompt = f"""
+Eres un detector experto de clips virales de transmisiones en vivo. Analiza el AUDIO
+completo de este bloque de {duration} segundos. Detecta batallas entre rivales, retos
+propuestos, aceptados y RETOS REALMENTE CUMPLIDOS, reacciones fuertes, bromas, tensión,
+risas, bailes, celebraciones, sorpresas y frases emocionantes.
+No confundas proponer/aceptar un reto con cumplirlo: solo marca reto_cumplido si el audio
+da evidencia clara de que la persona lo realizó. No inventes diálogos ni acciones.
+Devuelve SOLO JSON: {{"moments":[{{"time_seconds":120,"category":"reto_cumplido|reto|batalla|reaccion|humor|risa|baile|celebracion|sorpresa|tension|otro","description":"evidencia audible","quote":"frase audible o vacío","score":90}}]}}
+time_seconds entre 0 y {duration}. score 0-100. Máximo 10 momentos. Si no hay, moments vacío.
+"""
         moments = []
-        for item in raw[:10]:
-            if not isinstance(item, dict):
-                continue
-            try:
-                offset = float(item.get("time_seconds"))
-                score = int(float(item.get("score", 0)))
-            except (TypeError, ValueError):
-                continue
-            if 0 <= offset < duration and 40 <= score <= 100:
-                moments.append({"time_seconds": round(offset),
-                                "category": str(item.get("category", "otro"))[:40],
-                                "description": str(item.get("description", ""))[:300],
-                                "quote": str(item.get("quote", ""))[:220],
-                                "score": score})
-        return moments, len(frames)
+        timeout = httpx.Timeout(GEMINI_TIMEOUT, connect=20)
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            # Primera petición: el audio completo, sin imágenes adjuntas.
+            if on_progress:
+                on_progress("audio", 0, len(frames))
+            audio_response = await gemini_request(
+                client, endpoint, api_key,
+                [{"text": audio_prompt}, {"inline_data": {"mime_type": "audio/mpeg", "data": audio_b64}}],
+                2500
+            )
+            moments.extend(parse_gemini_moments(audio_response, duration, "gemini_audio"))
+
+            # Peticiones visuales pequeñas: 15 fotogramas por petición.
+            batches = [frames[i:i + FRAME_BATCH_SIZE] for i in range(0, len(frames), FRAME_BATCH_SIZE)]
+            for batch_index, batch in enumerate(batches):
+                if on_progress:
+                    on_progress("visual", batch_index, len(batches))
+                visual_prompt = f"""
+Analiza estos {len(batch)} fotogramas de una transmisión en vivo. Cada fotograma lleva
+su segundo exacto dentro del bloque. Detecta acciones visuales claras: reacciones,
+gestos, celebraciones, bailes, tensión, bromas, interacción entre rivales y retos
+visiblemente realizados. No inventes contexto ni declares reto_cumplido sin evidencia
+visual directa. Devuelve SOLO JSON:
+{{"moments":[{{"time_seconds":120,"category":"reto_cumplido|reto|batalla|reaccion|humor|risa|baile|celebracion|sorpresa|tension|otro","description":"acción visible y evidencia","quote":"","score":85}}]}}
+El time_seconds debe ser uno de los segundos indicados en los fotogramas de este grupo,
+entre 0 y {duration}. Máximo 6 momentos. Si no hay evidencia clara, devuelve moments vacío.
+"""
+                parts = [{"text": visual_prompt}]
+                for sec, encoded in batch:
+                    parts.append({"text": f"Fotograma correspondiente al segundo {sec} del bloque:"})
+                    parts.append({"inline_data": {"mime_type": "image/jpeg", "data": encoded}})
+                visual_response = await gemini_request(client, endpoint, api_key, parts, 1800)
+                moments.extend(parse_gemini_moments(visual_response, duration, "gemini_visual"))
+                if on_progress:
+                    on_progress("visual", batch_index + 1, len(batches))
+
+        # Deduplicar detecciones cercanas y conservar la de mayor puntuación.
+        deduped = []
+        for item in sorted(moments, key=lambda x: x["score"], reverse=True):
+            if all(abs(item["time_seconds"] - old["time_seconds"]) >= 18 for old in deduped):
+                deduped.append(item)
+        return sorted(deduped[:MAX_MOMENTS], key=lambda x: x["time_seconds"]), len(frames)
     finally:
         if os.path.exists(audio_path):
             os.remove(audio_path)
@@ -401,7 +465,7 @@ def gemini_moment(item, block_start, mode):
     return {"start": format_time(start), "end": format_time(start+length),
             "duration_seconds": length, "peak_db": None, "score": item["score"],
             "time_seconds": center, "category": item["category"],
-            "description": item["description"], "quote": item["quote"], "source": "gemini"}
+            "description": item["description"], "quote": item["quote"], "source": item["source"]}
 
 
 async def run_full_analysis(task_id, url, mode, total_seconds):
@@ -429,10 +493,19 @@ async def run_full_analysis(task_id, url, mode, total_seconds):
             seconds_done += len(levels)
             for region in detect_regions(levels):
                 candidates.append(make_moment(region, block_start, mode))
-            task["stage"] = "gemini_visual_audio"
-            task["message"] = f"Gemini analiza audio y video del bloque {block+1}/{total_blocks}"
+
+            task["stage"] = "gemini_audio"
+            task["message"] = f"Gemini analiza el audio del bloque {block+1}/{total_blocks}"
+            def gemini_progress(stage, done, total):
+                if stage == "audio":
+                    task["stage"] = "gemini_audio"
+                    task["message"] = f"Gemini analiza audio: bloque {block+1}/{total_blocks}"
+                else:
+                    task["stage"] = "gemini_visual"
+                    task["message"] = f"Gemini analiza fotogramas {done}/{total}: bloque {block+1}/{total_blocks}"
+                task["progress_percent"] = min(99, round(((block + .7 + .3 * (done / max(1, total)))/total_blocks)*100))
             try:
-                items, frame_count = await analyze_with_gemini(url, block_start, block_duration)
+                items, frame_count = await analyze_with_gemini(url, block_start, block_duration, gemini_progress)
                 candidates.extend(gemini_moment(x, block_start, mode) for x in items)
                 task["gemini_moments_found"] += len(items)
                 task["frames_analyzed"] += frame_count
