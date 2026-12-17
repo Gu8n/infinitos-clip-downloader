@@ -201,7 +201,6 @@ async def analyze_with_gemini(url,start,duration=900,on_progress=None,battle_mod
     found=[]; audio_chunks=math.ceil(duration/AUDIO_CHUNK_SECONDS)
     timeout=httpx.Timeout(GEMINI_TIMEOUT,connect=20)
     async with httpx.AsyncClient(timeout=timeout) as client:
-        # Cada solicitud contiene solo 3 minutos de audio para evitar una petición enorme.
         for idx in range(audio_chunks):
             offset=idx*AUDIO_CHUNK_SECONDS; length=min(AUDIO_CHUNK_SECONDS,duration-offset)
             fd,path=tempfile.mkstemp(suffix=".mp3");os.close(fd)
@@ -221,7 +220,6 @@ async def analyze_with_gemini(url,start,duration=900,on_progress=None,battle_mod
                 found.extend(local_items)
             finally:
                 if os.path.exists(path):os.remove(path)
-        # Extraer fotogramas después del audio; la interfaz muestra esta fase por separado.
         if on_progress:on_progress("frames",0,1)
         frames=await extract_frames(url,start,duration)
         batches=[frames[i:i+FRAME_BATCH_SIZE] for i in range(0,len(frames),FRAME_BATCH_SIZE)]
@@ -300,6 +298,30 @@ async def detect_moments(data:DetectRequest):
         moments.extend(gemini_moment(x,data.start_seconds,data.duration_mode) for x in items)
     except Exception as e:status="unavailable";message=str(e)[:400]
     moments=choose_best_moments(moments);return {"status":"success","message":"Análisis multimodal terminado" if status=="active" else "Análisis de actividad terminado","seconds_analyzed":duration if data.battle_mode else len(levels),"baseline_db":round(statistics.median(levels),1) if levels else None,"moments_found":len(moments),"moments":moments,"gemini_status":status,"gemini_message":message,"frames_analyzed":frames,"note":"Se combinan audio y fotogramas con Gemini." if status=="active" else "Gemini no pudo analizar este tramo."}
+
+@app.post("/api/download-full")
+async def download_full(data:PlaylistRequest):
+    url=validate_url(data.url)
+    info=await get_playlist_info(url)
+    total=info["duration_seconds"]
+    if not info["segments"] or total<=0:
+        raise HTTPException(400,"La transmisión no parece finalizada o no tiene duración disponible")
+    if total>21600:
+        raise HTTPException(400,"El límite de descarga completa es de 6 horas")
+    ff=shutil.which("ffmpeg")
+    if not ff:
+        raise HTTPException(500,"FFmpeg no está disponible")
+    fd,out=tempfile.mkstemp(suffix=".mp4");os.close(fd)
+    cmd=[ff,"-y","-hide_banner","-loglevel","error","-i",url,"-map","0:v:0","-map","0:a:0?","-c","copy","-movflags","+faststart",out]
+    try:
+        await run_process(cmd,14400)
+        if not os.path.exists(out) or not os.path.getsize(out):
+            raise HTTPException(502,"El MP4 quedó vacío")
+        return FileResponse(out,media_type="video/mp4",filename="infinitos-directo-completo-hd.mp4",background=BackgroundTask(lambda:os.path.exists(out) and os.remove(out)))
+    except Exception:
+        if os.path.exists(out):os.remove(out)
+        raise
+
 @app.post("/api/create-clip")
 async def create_clip(data:ClipRequest):
     url=validate_url(data.url);start=parse_time(data.start);end=parse_time(data.end);duration=end-start
