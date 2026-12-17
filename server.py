@@ -36,8 +36,8 @@ MAX_MOMENTS = 10
 MAX_PLAYLIST_BYTES = 8 * 1024 * 1024
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 GEMINI_AUDIO_MAX_BYTES = 18 * 1024 * 1024
-FRAME_INTERVAL = 10
-MAX_FRAMES = 90
+FRAME_INTERVAL = 15
+MAX_FRAMES = 60
 FRAME_BATCH_SIZE = 15
 GEMINI_TIMEOUT = 180
 analysis_tasks = {}
@@ -57,11 +57,13 @@ class DetectRequest(BaseModel):
     url: str
     start_seconds: int = Field(default=0, ge=0)
     duration_mode: str = "mixed"
+    battle_mode: bool = False
 
 
 class FullAnalysisRequest(BaseModel):
     url: str
     duration_mode: str = "mixed"
+    battle_mode: bool = False
 
 
 def validate_url(url):
@@ -369,7 +371,7 @@ async def gemini_request(client, endpoint, api_key, parts, max_tokens=2500):
     raise RuntimeError(f"Gemini no respondió después de 3 intentos: {last_error}")
 
 
-async def analyze_with_gemini(url, start_seconds, duration=900, on_progress=None):
+async def analyze_with_gemini(url, start_seconds, duration=900, on_progress=None, battle_mode=False):
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         raise RuntimeError("Falta configurar GEMINI_API_KEY en Render")
@@ -400,14 +402,23 @@ async def analyze_with_gemini(url, start_seconds, duration=900, on_progress=None
 
         frames = await extract_video_frames(url, start_seconds, duration)
         endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+        battle_focus = (
+            "MODO BATALLAS CON RETO ACTIVADO. Prioriza la secuencia de cada enfrentamiento: "
+            "quién lanza el reto, quién responde, si acepta o rechaza, la tensión, contraataques, "
+            "reacciones de ambos participantes, bromas y el desenlace. Detecta retos aunque no "
+            "pronuncien literalmente la palabra reto, usando el contexto de desafío entre rivales. "
+            "Distingue reto_propuesto, reto_aceptado, reto_rechazado y reto_cumplido. Solo marca "
+            "reto_cumplido si hay evidencia audible clara de que se realizó; una promesa no cuenta."
+            if battle_mode else
+            "Detecta momentos virales generales: batallas, retos, reacciones, humor, risas, bailes, "
+            "celebraciones, sorpresas y tensión."
+        )
         audio_prompt = f"""
 Eres un detector experto de clips virales de transmisiones en vivo. Analiza el AUDIO
-completo de este bloque de {duration} segundos. Detecta batallas entre rivales, retos
-propuestos, aceptados y RETOS REALMENTE CUMPLIDOS, reacciones fuertes, bromas, tensión,
-risas, bailes, celebraciones, sorpresas y frases emocionantes.
-No confundas proponer/aceptar un reto con cumplirlo: solo marca reto_cumplido si el audio
-da evidencia clara de que la persona lo realizó. No inventes diálogos ni acciones.
-Devuelve SOLO JSON: {{"moments":[{{"time_seconds":120,"category":"reto_cumplido|reto|batalla|reaccion|humor|risa|baile|celebracion|sorpresa|tension|otro","description":"evidencia audible","quote":"frase audible o vacío","score":90}}]}}
+completo de este bloque de {duration} segundos.
+{battle_focus}
+No inventes diálogos ni acciones. Conserva frases audibles exactas cuando existan.
+Devuelve SOLO JSON: {{"moments":[{{"time_seconds":120,"category":"reto_propuesto|reto_aceptado|reto_rechazado|reto_cumplido|reto|batalla|reaccion|humor|risa|baile|celebracion|sorpresa|tension|otro","description":"evidencia audible y contexto","quote":"frase audible o vacío","score":90}}]}}
 time_seconds entre 0 y {duration}. score 0-100. Máximo 10 momentos. Si no hay, moments vacío.
 """
         moments = []
@@ -428,13 +439,21 @@ time_seconds entre 0 y {duration}. score 0-100. Máximo 10 momentos. Si no hay, 
             for batch_index, batch in enumerate(batches):
                 if on_progress:
                     on_progress("visual", batch_index, len(batches))
+                visual_focus = (
+                    "Identifica a los rivales, sus gestos de desafío, respuestas, reacciones, "
+                    "celebraciones, tensión y acciones que indiquen el desarrollo de un reto. "
+                    "Relaciona los fotogramas con el contexto del audio. No declares reto_cumplido "
+                    "sin evidencia visual directa."
+                    if battle_mode else
+                    "Detecta reacciones, gestos, celebraciones, bailes, tensión, bromas, interacción "
+                    "entre rivales y retos visiblemente realizados."
+                )
                 visual_prompt = f"""
 Analiza estos {len(batch)} fotogramas de una transmisión en vivo. Cada fotograma lleva
-su segundo exacto dentro del bloque. Detecta acciones visuales claras: reacciones,
-gestos, celebraciones, bailes, tensión, bromas, interacción entre rivales y retos
-visiblemente realizados. No inventes contexto ni declares reto_cumplido sin evidencia
-visual directa. Devuelve SOLO JSON:
-{{"moments":[{{"time_seconds":120,"category":"reto_cumplido|reto|batalla|reaccion|humor|risa|baile|celebracion|sorpresa|tension|otro","description":"acción visible y evidencia","quote":"","score":85}}]}}
+su segundo exacto dentro del bloque.
+{visual_focus}
+No inventes contexto ni acciones. Devuelve SOLO JSON:
+{{"moments":[{{"time_seconds":120,"category":"reto_propuesto|reto_aceptado|reto_rechazado|reto_cumplido|reto|batalla|reaccion|humor|risa|baile|celebracion|sorpresa|tension|otro","description":"acción visible y evidencia","quote":"","score":85}}]}}
 El time_seconds debe ser uno de los segundos indicados en los fotogramas de este grupo,
 entre 0 y {duration}. Máximo 6 momentos. Si no hay evidencia clara, devuelve moments vacío.
 """
@@ -460,15 +479,19 @@ entre 0 y {duration}. Máximo 6 momentos. Si no hay evidencia clara, devuelve mo
 
 def gemini_moment(item, block_start, mode):
     center = block_start + item["time_seconds"]
-    length = 60 if mode == "mixed" and item["score"] >= 80 else 45 if mode == "mixed" and item["score"] >= 60 else 30 if mode == "mixed" else int(mode)
+    category = str(item.get("category", "otro"))
+    priority_categories = {"reto_propuesto", "reto_aceptado", "reto_rechazado", "reto_cumplido",
+                           "reto", "batalla", "reaccion", "tension", "celebracion", "humor"}
+    score = min(100, item["score"] + (8 if category in priority_categories else 0))
+    length = 60 if mode == "mixed" and score >= 80 else 45 if mode == "mixed" and score >= 60 else 30 if mode == "mixed" else int(mode)
     start = max(0, center-length//2)
     return {"start": format_time(start), "end": format_time(start+length),
-            "duration_seconds": length, "peak_db": None, "score": item["score"],
-            "time_seconds": center, "category": item["category"],
+            "duration_seconds": length, "peak_db": None, "score": score,
+            "time_seconds": center, "category": category,
             "description": item["description"], "quote": item["quote"], "source": item["source"]}
 
 
-async def run_full_analysis(task_id, url, mode, total_seconds):
+async def run_full_analysis(task_id, url, mode, total_seconds, battle_mode=False):
     task = analysis_tasks[task_id]
     total_blocks = math.ceil(total_seconds / BLOCK_SECONDS)
     task.update({"status": "running", "total_blocks": total_blocks, "current_block": 0,
@@ -489,10 +512,19 @@ async def run_full_analysis(task_id, url, mode, total_seconds):
                 task["seconds_analyzed"] = seconds_done + min(int(done), block_duration)
                 task["message"] = f"Analizando audio: bloque {block+1}/{total_blocks} ({int(fraction*100)}%)"
 
-            levels = await asyncio.wait_for(scan_audio(url, block_start, block_duration, progress), timeout=900)
-            seconds_done += len(levels)
-            for region in detect_regions(levels):
-                candidates.append(make_moment(region, block_start, mode))
+            if battle_mode:
+                # En modo batalla Gemini analiza el audio directamente; evitamos una segunda
+                # lectura completa del mismo bloque solo para medir picos de volumen.
+                levels = []
+                seconds_done += block_duration
+                task["seconds_analyzed"] = seconds_done
+                task["progress_percent"] = min(99, round(((block + 0.7) / total_blocks) * 100))
+                task["message"] = f"Preparando análisis inteligente de batalla: bloque {block+1}/{total_blocks}"
+            else:
+                levels = await asyncio.wait_for(scan_audio(url, block_start, block_duration, progress), timeout=900)
+                seconds_done += len(levels)
+                for region in detect_regions(levels):
+                    candidates.append(make_moment(region, block_start, mode))
 
             task["stage"] = "gemini_audio"
             task["message"] = f"Gemini analiza el audio del bloque {block+1}/{total_blocks}"
@@ -505,7 +537,13 @@ async def run_full_analysis(task_id, url, mode, total_seconds):
                     task["message"] = f"Gemini analiza fotogramas {done}/{total}: bloque {block+1}/{total_blocks}"
                 task["progress_percent"] = min(99, round(((block + .7 + .3 * (done / max(1, total)))/total_blocks)*100))
             try:
-                items, frame_count = await analyze_with_gemini(url, block_start, block_duration, gemini_progress)
+                items, frame_count = await analyze_with_gemini(
+                    url, block_start, block_duration, gemini_progress, battle_mode
+                )
+                if battle_mode:
+                    allowed = {"reto_propuesto", "reto_aceptado", "reto_rechazado", "reto_cumplido",
+                               "reto", "batalla", "reaccion", "tension", "celebracion", "humor", "risa"}
+                    items = [x for x in items if x.get("category") in allowed]
                 candidates.extend(gemini_moment(x, block_start, mode) for x in items)
                 task["gemini_moments_found"] += len(items)
                 task["frames_analyzed"] += frame_count
@@ -549,7 +587,7 @@ async def start_full_analysis(data: FullAnalysisRequest):
         "total_seconds": total, "seconds_analyzed": 0, "moments_found": 0,
         "gemini_moments_found": 0, "frames_analyzed": 0, "gemini_status": "pending",
         "stage": "queued", "moments": []}
-    asyncio.create_task(run_full_analysis(task_id, url, data.duration_mode, total))
+    asyncio.create_task(run_full_analysis(task_id, url, data.duration_mode, total, data.battle_mode))
     return {"status": "success", "message": "Análisis completo iniciado", "task_id": task_id,
             "total_seconds": total, "total_blocks": math.ceil(total/BLOCK_SECONDS)}
 
@@ -568,17 +606,33 @@ async def detect_moments(data: DetectRequest):
     if data.start_seconds > 86400:
         raise HTTPException(400, "El inicio supera el límite permitido")
     validate_duration_mode(data.duration_mode)
-    levels = await asyncio.wait_for(scan_audio(url, data.start_seconds, 900), timeout=900)
-    moments = [make_moment(x, data.start_seconds, data.duration_mode) for x in detect_regions(levels)]
+    if data.battle_mode:
+        playlist_info = await get_playlist_info(url)
+        analysis_duration = min(900, max(0, playlist_info["duration_seconds"] - data.start_seconds))
+        if analysis_duration <= 0:
+            raise HTTPException(400, "El inicio está fuera de la transmisión")
+        levels = []
+    else:
+        levels = await asyncio.wait_for(scan_audio(url, data.start_seconds, 900), timeout=900)
+        analysis_duration = min(900, len(levels))
+    moments = [] if data.battle_mode else [
+        make_moment(x, data.start_seconds, data.duration_mode) for x in detect_regions(levels)
+    ]
     gemini_status, message, frame_count = "active", "", 0
     try:
-        items, frame_count = await analyze_with_gemini(url, data.start_seconds, min(900, len(levels)))
+        items, frame_count = await analyze_with_gemini(
+            url, data.start_seconds, analysis_duration, battle_mode=data.battle_mode
+        )
+        if data.battle_mode:
+            allowed = {"reto_propuesto", "reto_aceptado", "reto_rechazado", "reto_cumplido",
+                       "reto", "batalla", "reaccion", "tension", "celebracion", "humor", "risa"}
+            items = [x for x in items if x.get("category") in allowed]
         moments.extend(gemini_moment(x, data.start_seconds, data.duration_mode) for x in items)
     except Exception as err:
         gemini_status, message = "unavailable", str(err)[:400]
     moments = choose_best_moments(moments)
     return {"status": "success", "message": "Análisis multimodal terminado" if gemini_status == "active" else "Análisis de actividad terminado",
-        "seconds_analyzed": len(levels), "baseline_db": round(statistics.median(levels), 1),
+        "seconds_analyzed": (analysis_duration if data.battle_mode else len(levels)), "baseline_db": (round(statistics.median(levels), 1) if levels else None),
         "moments_found": len(moments), "moments": moments, "gemini_status": gemini_status,
         "gemini_message": message, "frames_analyzed": frame_count,
         "note": "Se combinan audio y fotogramas con Gemini. Los tiempos son aproximados." if gemini_status == "active" else "El detector de audio funcionó, pero Gemini no pudo analizar este tramo."}
