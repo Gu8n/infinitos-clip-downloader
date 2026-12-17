@@ -151,7 +151,6 @@ async def get_playlist_info(url):
                 ).lower().startswith(
                     ("application/vnd.apple.mpegurl", "application/x-mpegurl", "audio/mpegurl", "text/plain")
                 ):
-                    # Algunos servidores entregan M3U8 como text/plain
                     pass
 
                 if not response.headers.get("content-length"):
@@ -793,4 +792,86 @@ async def create_clip(data: ClipRequest):
         raise HTTPException(
             500,
             "Error procesando el fragmento"
+        )
+
+
+# ==========================================
+# INTEGRACIÓN GOOGLE GEMINI
+# ==========================================
+
+@app.get("/api/test-gemini")
+async def test_gemini():
+    api_key = os.getenv("GEMINI_API_KEY")
+
+    if not api_key:
+        raise HTTPException(
+            500,
+            "Falta configurar GEMINI_API_KEY en Render"
+        )
+
+    endpoint = (
+        "https://generativelanguage.googleapis.com/v1beta/"
+        "models/gemini-3.5-flash-lite:generateContent"
+    )
+
+    payload = {
+        "contents": [{
+            "parts": [{
+                "text": "Responde solamente: GEMINI CONECTADO"
+            }]
+        }],
+        "generationConfig": {
+            "temperature": 0,
+            "maxOutputTokens": 30
+        }
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=40) as client:
+            response = await client.post(
+                endpoint,
+                headers={"x-goog-api-key": api_key},
+                json=payload
+            )
+
+        if response.status_code != 200:
+            raise HTTPException(
+                response.status_code,
+                "Error de Gemini: " + response.text[:500]
+            )
+
+        result = response.json()
+
+        answer = (
+            result.get("candidates", [{}])[0]
+            .get("content", {})
+            .get("parts", [{}])[0]
+            .get("text", "")
+        )
+
+        if not answer:
+            raise HTTPException(
+                502,
+                "Gemini respondió, pero no devolvió texto"
+            )
+
+        return {
+            "status": "success",
+            "message": answer,
+            "model": "gemini-3.5-flash-lite"
+        }
+
+    except HTTPException:
+        raise
+
+    except httpx.TimeoutException:
+        raise HTTPException(
+            504,
+            "Gemini tardó demasiado en responder"
+        )
+
+    except httpx.HTTPError:
+        raise HTTPException(
+            502,
+            "No se pudo conectar con Google Gemini"
         )
