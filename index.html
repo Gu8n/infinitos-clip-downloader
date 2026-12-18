@@ -9,6 +9,16 @@
 </head>
 <body><div class="container">
 <header><div class="logo">♾️ INFINITOS <span>CLIPS</span></div><p class="subtitle">GOSH LIVE • INTELLIGENT CLIP DOWNLOADER</p></header>
+
+<section class="card">
+<h2>🔗 EXTRACTOR M3U8 GOSH</h2>
+<p class="small">Pega el enlace corto o la publicación de Gosh. El servidor buscará una dirección M3U8 visible en la página.</p>
+<label>Enlace de Gosh</label>
+<input id="goshPageUrl" type="url" value="https://go1.sh/foK0vYt" placeholder="https://go1.sh/...">
+<button id="extractBtn" onclick="extractGoshM3U8()">EXTRAER M3U8 AUTOMÁTICAMENTE</button>
+<div id="extractResult" class="result" hidden></div>
+</section>
+
 <section class="card"><h2>🎬 Transmisión GOSH</h2><label>Enlace directo M3U8</label><input id="videoUrl" type="url" placeholder="Pega aquí el enlace M3U8"><button id="inspectBtn" onclick="inspectPlaylist()">COMPROBAR TRANSMISIÓN</button><div id="inspectResult" class="result" hidden></div>
 <button id="downloadFullBtn" class="secondary" onclick="downloadFullHD()">⬇️ DESCARGAR DIRECTO COMPLETO EN HD</button><p class="small">Descarga la transmisión completa ya finalizada, sin recomprimir el video. Límite: 6 horas.</p>
 </section>
@@ -27,6 +37,18 @@ const el=id=>document.getElementById(id);const sleep=ms=>new Promise(r=>setTimeo
 function modeIsBattle(){return el('analysisMode').value==='battle'}
 function updateModeNote(){el('modeNote').textContent=modeIsBattle()?'Gemini busca quién propone el reto, quién responde, aceptación o rechazo, tensión, reacciones, bromas y desenlace. El reto solo se marca cumplido si hay evidencia.':'Detecta reacciones, humor, bailes, celebraciones, sorpresas, tensión, retos y otros momentos destacados.'}
 function show(id,msg){el(id).hidden=false;el(id).textContent=msg}
+async function extractGoshM3U8(){
+ const url=el('goshPageUrl').value.trim(),b=el('extractBtn');
+ if(!url){show('extractResult','Pega primero el enlace de Gosh.');return}
+ b.disabled=true;b.textContent='BUSCANDO FUENTE...';show('extractResult','Abriendo la publicación y buscando una dirección HLS...');
+ try{
+  const r=await fetch(API+'/api/extract-m3u8',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url})});
+  const d=await r.json();if(!r.ok)throw Error(d.detail||'No se pudo extraer');
+  if(!d.m3u8){show('extractResult',(d.message||'No se encontró una M3U8 visible.')+(d.resolved_url?'\nPágina resuelta: '+d.resolved_url:''));return}
+  el('videoUrl').value=d.m3u8;show('extractResult','✓ Posible M3U8 encontrada y colocada en el campo de transmisión.\nPulsa COMPROBAR TRANSMISIÓN para verificarla.');
+ }catch(e){show('extractResult','Error: '+e.message)}
+ finally{b.disabled=false;b.textContent='EXTRAER M3U8 AUTOMÁTICAMENTE'}
+}
 function renderMoments(id,moments){const box=el(id);box.hidden=false;box.innerHTML='';const h=document.createElement('strong');h.className='status';h.textContent='✓ MOMENTOS ENCONTRADOS';box.appendChild(h);if(!moments||!moments.length){const p=document.createElement('p');p.textContent='No se encontraron momentos destacados con este modo.';box.appendChild(p);return}moments.forEach((m,i)=>{const card=document.createElement('div');card.className='moment';const title=document.createElement('strong');title.textContent='MOMENTO '+(i+1)+(m.category?' • '+m.category.replaceAll('_',' ').toUpperCase():'');const p=document.createElement('p');p.textContent=(m.start||'')+' → '+(m.end||'')+' | '+(m.duration_seconds||'')+' s | Puntuación: '+(m.score??'—');card.append(title,p);if(m.description){const d=document.createElement('p');d.textContent=m.description;card.appendChild(d)}if(m.quote){const q=document.createElement('p');q.textContent='“'+m.quote+'”';card.appendChild(q)}const b=document.createElement('button');b.textContent='DESCARGAR ESTE CLIP';b.onclick=()=>downloadClipValues(m.start,m.end,b);card.appendChild(b);box.appendChild(card)})}
 async function inspectPlaylist(){const url=el('videoUrl').value.trim();if(!url){show('inspectResult','Pega primero el enlace M3U8.');return}const b=el('inspectBtn');b.disabled=true;b.textContent='COMPROBANDO...';try{const r=await fetch(API+'/api/inspect-playlist',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url})});const d=await r.json();if(!r.ok)throw Error(d.detail||'Error al comprobar');show('inspectResult','✓ Playlist encontrada • '+d.segments+' segmentos • '+Math.floor(d.duration_seconds/60)+' min '+Math.floor(d.duration_seconds%60)+' s')}catch(e){show('inspectResult','Error: '+e.message)}finally{b.disabled=false;b.textContent='COMPROBAR TRANSMISIÓN'}}
 async function downloadFullHD(){const url=el('videoUrl').value.trim(),b=el('downloadFullBtn');if(!url){show('inspectResult','Pega primero el enlace M3U8.');return}const old=b.textContent;b.disabled=true;b.textContent='PREPARANDO DESCARGA HD...';show('inspectResult','Descargando el directo completo. No cierres esta página; el archivo puede ser grande.');try{const r=await fetch(API+'/api/download-full',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url})});if(!r.ok){let d={};try{d=await r.json()}catch(_){}throw Error(d.detail||'No se pudo descargar el directo')}const blob=await r.blob();if(!blob.size)throw Error('El archivo recibido está vacío');const u=URL.createObjectURL(blob),a=document.createElement('a');a.href=u;a.download='infinitos-directo-completo-hd.mp4';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),120000);show('inspectResult','✓ Descarga iniciada: infinitos-directo-completo-hd.mp4. Revisa los archivos de tu celular.')}catch(e){show('inspectResult','Error: '+e.message)}finally{b.disabled=false;b.textContent=old}}
