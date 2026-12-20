@@ -1,8 +1,6 @@
 """
 INFINITOS CLIP DOWNLOADER - trabajos multimedia en segundo plano.
-Importa la app existente (incluido el extractor Gosh) y sustituye las
-rutas síncronas de creación de clips/descarga HD.
-
+Diagnóstico FFmpeg: registra inicio, apertura de entrada, progreso y errores.
 Render Start Command:
 uvicorn server_jobs:app --host 0.0.0.0 --port $PORT
 """
@@ -44,25 +42,55 @@ def _prune_jobs():
             media_jobs.pop(jid, None)
 
 
+async def _drain_stderr(stream, job):
+    """Lee stderr continuamente para evitar bloqueo y conservar diagnóstico."""
+    tail = []
+    while True:
+        line = await stream.readline()
+        if not line:
+            break
+        message = line.decode("utf-8", errors="replace").strip()
+        if not message:
+            continue
+        tail.append(message)
+        if len(tail) > 30:
+            tail.pop(0)
+        low = message.lower()
+        if "opening" in low or "opened" in low or "input" in low:
+            job.update(message="FFmpeg está abriendo/leyendo la fuente de video.")
+        elif "error" in low or "failed" in low or "timed out" in low:
+            print(f"[CLIP {job['task_id']}] FFmpeg: {message}", flush=True)
+        else:
+            print(f"[CLIP {job['task_id']}] {message}", flush=True)
+    job["_stderr_tail"] = tail
+
+
 async def _run_ffmpeg_with_progress(command, job, duration, timeout):
-    """
-    Ejecuta FFmpeg leyendo -progress pipe:1.
-    FFmpeg entrega out_time_ms en microsegundos; se convierte a porcentaje.
-    """
     command = command[:-1] + [
         "-progress", "pipe:1",
         "-stats_period", "1",
         "-nostats",
         command[-1],
     ]
+
+    # No imprimir la URL firmada ni parámetros privados.
+    safe_command = [os.path.basename(command[0])]
+    safe_command.extend("<URL>" if part == job.get("_source_url") else part
+                        for part in command[1:])
+    print(f"[CLIP {job['task_id']}] Iniciando FFmpeg. Duración objetivo: {duration}s. "
+          f"Comando: {' '.join(safe_command)}", flush=True)
+
     proc = await asyncio.create_subprocess_exec(
         *command,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
+    job.update(message="FFmpeg iniciado; esperando que abra la fuente.")
+    stderr_task = asyncio.create_task(_drain_stderr(proc.stderr, job))
     deadline = time.monotonic() + timeout
-    last_progress_time = time.monotonic()
     last_percent = 15
+    last_report = time.monotonic()
+    got_progress = False
 
     try:
         while True:
@@ -71,49 +99,60 @@ async def _run_ffmpeg_with_progress(command, job, duration, timeout):
                 raise asyncio.TimeoutError
 
             try:
-                line = await asyncio.wait_for(proc.stdout.readline(), timeout=min(30, remaining))
+                line = await asyncio.wait_for(
+                    proc.stdout.readline(), timeout=min(20, remaining)
+                )
             except asyncio.TimeoutError:
                 if time.monotonic() >= deadline:
                     raise
-                # No se recibió avance durante 30 segundos: no inventamos progreso.
+                idle = int(time.monotonic() - last_report)
                 job.update(
-                    message="FFmpeg sigue trabajando; esperando el siguiente avance.",
+                    message=f"FFmpeg no reporta avance desde hace {idle}s; "
+                            "revisando si la fuente responde.",
                     last_progress_check=int(time.time()),
                 )
+                print(f"[CLIP {job['task_id']}] Sin progreso stdout durante {idle}s.",
+                      flush=True)
                 continue
 
             if not line:
                 break
 
-            text = line.decode("utf-8", errors="replace").strip()
-            if text.startswith("out_time_ms="):
+            text_line = line.decode("utf-8", errors="replace").strip()
+            if text_line.startswith("out_time_ms="):
                 try:
-                    elapsed_us = int(text.split("=", 1)[1])
+                    elapsed_us = int(text_line.split("=", 1)[1])
+                    got_progress = True
+                    last_report = time.monotonic()
                     if duration and duration > 0 and elapsed_us >= 0:
-                        percent = 15 + int(min(1.0, elapsed_us / (duration * 1_000_000)) * 80)
+                        percent = 15 + int(
+                            min(1.0, elapsed_us / (duration * 1_000_000)) * 80
+                        )
                         percent = max(last_percent, min(95, percent))
                         if percent > last_percent:
                             last_percent = percent
-                            last_progress_time = time.monotonic()
                             job.update(
                                 progress_percent=percent,
                                 message=f"Procesando video con FFmpeg: {percent}%",
                             )
                 except (ValueError, ZeroDivisionError):
                     pass
-            elif text == "progress=end":
-                break
+            elif text_line.startswith("progress="):
+                last_report = time.monotonic()
 
         remaining = max(1, deadline - time.monotonic())
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=remaining)
-        except asyncio.TimeoutError:
-            raise
+        await asyncio.wait_for(proc.wait(), timeout=remaining)
+        await stderr_task
 
-        stderr = await proc.stderr.read()
         if proc.returncode != 0:
-            detail = stderr.decode("utf-8", errors="replace")[-700:].strip()
-            raise RuntimeError("FFmpeg no pudo crear el MP4: " + (detail or f"código {proc.returncode}"))
+            detail = "\n".join(job.get("_stderr_tail", []))[-1800:].strip()
+            raise RuntimeError(
+                "FFmpeg no pudo crear el MP4: " +
+                (detail or f"código {proc.returncode}")
+            )
+        if not got_progress:
+            print(f"[CLIP {job['task_id']}] FFmpeg terminó sin reportar out_time_ms.",
+                  flush=True)
 
     except BaseException:
         if proc.returncode is None:
@@ -121,6 +160,12 @@ async def _run_ffmpeg_with_progress(command, job, duration, timeout):
             try:
                 await asyncio.wait_for(proc.wait(), timeout=10)
             except Exception:
+                pass
+        if not stderr_task.done():
+            stderr_task.cancel()
+            try:
+                await stderr_task
+            except BaseException:
                 pass
         raise
 
@@ -146,7 +191,7 @@ async def _run_job(job_id, kind, url, start=None, duration=None):
 
             if kind == "clip":
                 command = [
-                    ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                    ffmpeg, "-y", "-hide_banner", "-loglevel", "info",
                     "-ss", str(start), "-i", url, "-t", str(duration),
                     "-map", "0:v:0", "-map", "0:a:0?",
                     "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
@@ -158,20 +203,25 @@ async def _run_job(job_id, kind, url, start=None, duration=None):
                 filename = "infinitos-clip.mp4"
             else:
                 command = [
-                    ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                    ffmpeg, "-y", "-hide_banner", "-loglevel", "info",
                     "-i", url, "-map", "0:v:0", "-map", "0:a:0?",
                     "-c", "copy", "-movflags", "+faststart", output,
                 ]
                 timeout = 14400
-                # La duración se consulta al crear el trabajo y se guarda en el job.
                 progress_duration = job.get("duration_seconds") or 0
                 filename = "infinitos-directo-completo-hd.mp4"
 
             job.update(
                 progress_percent=15,
-                message="Procesando video con FFmpeg.",
+                message="FFmpeg está iniciando la lectura de la fuente.",
+                _source_url=url,
             )
-            await _run_ffmpeg_with_progress(command, job, progress_duration, timeout)
+            print(f"[CLIP {job_id}] Trabajo iniciado. Tipo={kind}; "
+                  f"duración={progress_duration}s; FFmpeg={ffmpeg}", flush=True)
+
+            await _run_ffmpeg_with_progress(
+                command, job, progress_duration, timeout
+            )
 
             if not os.path.isfile(output) or os.path.getsize(output) <= 0:
                 raise RuntimeError("FFmpeg terminó, pero el MP4 está vacío.")
@@ -184,33 +234,39 @@ async def _run_job(job_id, kind, url, start=None, duration=None):
                 filename=filename,
                 file_size=os.path.getsize(output),
             )
+            print(f"[CLIP {job_id}] COMPLETADO. Tamaño={job['file_size']} bytes.",
+                  flush=True)
             output = None
 
         except asyncio.TimeoutError:
             job.update(
                 status="failed",
                 progress_percent=0,
-                message="FFmpeg superó el tiempo máximo de procesamiento. Intenta con un clip más corto o revisa la URL M3U8.",
+                message="FFmpeg superó el tiempo máximo. Revisa la URL M3U8 o la conexión de la fuente.",
             )
+            print(f"[CLIP {job_id}] TIMEOUT procesando el video.", flush=True)
         except Exception as exc:
             job.update(
                 status="failed",
                 progress_percent=0,
-                message=str(exc)[:500],
+                message=str(exc)[:1200],
             )
+            print(f"[CLIP {job_id}] ERROR: {exc}", flush=True)
         finally:
+            job.pop("_source_url", None)
+            job.pop("_stderr_tail", None)
             _cleanup(output)
 
 
 def _remove_old_media_routes():
     targets = {("/api/create-clip", "POST"), ("/api/download-full", "POST")}
-    kept = []
-    for route in app.router.routes:
-        methods = getattr(route, "methods", set()) or set()
-        if (getattr(route, "path", None), "POST") in targets and "POST" in methods:
-            continue
-        kept.append(route)
-    app.router.routes = kept
+    app.router.routes = [
+        route for route in app.router.routes
+        if not (
+            (getattr(route, "path", None), "POST") in targets
+            and "POST" in (getattr(route, "methods", set()) or set())
+        )
+    ]
 
 
 _remove_old_media_routes()
@@ -286,10 +342,10 @@ async def media_job_status(job_id: str):
     job = media_jobs.get(job_id)
     if not job:
         raise HTTPException(
-            404,
-            "No se encontró el trabajo. Puede que Render se haya reiniciado.",
+            404, "No se encontró el trabajo. Puede que Render se haya reiniciado."
         )
-    return {k: v for k, v in job.items() if k != "file_path"}
+    return {k: v for k, v in job.items()
+            if k not in ("file_path", "_source_url", "_stderr_tail")}
 
 
 @app.get("/api/job-download/{job_id}")
